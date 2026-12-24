@@ -1,0 +1,285 @@
+namespace opencode_go_widget_blood
+
+priv fn jv(text: str) -> std.json.Value {
+    std.json.Value.parse(text) ?? std.json.Value.Null
+}
+
+priv fn rejects_usage(s: str) -> bool {
+    try { let _ = parse_usage(s)?; false } catch { _ => true }
+}
+
+priv fn rejects_catalog(s: str) -> bool {
+    try { let _ = parse_catalog(s)?; false } catch { _ => true }
+}
+
+priv fn model(id: str, name: str, go: Option<f64>, plus: Option<f64>, teams: Option<f64>, cost_json: str) -> ModelRecord {
+    ModelRecord {
+        id: id.clone()
+        name: name.clone()
+        monthly_usage: PlanValues { go, go_plus: plus, go_teams: teams }
+        cost: if cost_json == "" { .None } else { .Some(jv(cost_json)) }
+    }
+}
+
+const USAGE_OK: str = "{\"usage\":{\"rolling\":{\"status\":\"ok\",\"percent\":30,\"resetsAt\":\"2026-11-21T15:00:00.000Z\"},\"weekly\":{\"status\":\"rate-limited\",\"percent\":100,\"resetsAt\":\"2026-11-23T00:00:00.000Z\"},\"monthly\":{\"status\":\"ok\",\"percent\":50,\"resetsAt\":\"2026-12-01T00:00:00.000Z\"},\"extra\":{\"x\":1}},\"extra\":true}"
+
+test "parse_usage accepts the documented payload and ignores extra fields" {
+    let q = parse_usage(USAGE_OK)?
+    assert q.rolling.status == "ok" && q.rolling.percent == 30u8
+    assert q.rolling.resets_at == "2026-11-21T15:00:00.000Z"
+    assert q.weekly.status == "rate-limited" && q.weekly.percent == 100u8
+    assert q.monthly.percent == 50u8
+    assert q.fetched_at == 0u64
+}
+
+test "parse_usage rejects missing, malformed or out-of-range fields" {
+    assert rejects_usage("not json")
+    assert rejects_usage("{}")
+    assert rejects_usage("{\"usage\":[]}")
+    assert rejects_usage("{\"usage\":{\"rolling\":{\"percent\":30,\"resetsAt\":\"x\"},\"weekly\":{\"status\":\"ok\",\"percent\":1,\"resetsAt\":\"x\"},\"monthly\":{\"status\":\"ok\",\"percent\":1,\"resetsAt\":\"x\"}}}")
+    assert rejects_usage("{\"usage\":{\"rolling\":{\"status\":\"ok\",\"percent\":101,\"resetsAt\":\"x\"},\"weekly\":{\"status\":\"ok\",\"percent\":1,\"resetsAt\":\"x\"},\"monthly\":{\"status\":\"ok\",\"percent\":1,\"resetsAt\":\"x\"}}}")
+    assert rejects_usage("{\"usage\":{\"rolling\":{\"status\":\"\",\"percent\":1,\"resetsAt\":\"x\"},\"weekly\":{\"status\":\"ok\",\"percent\":1,\"resetsAt\":\"x\"},\"monthly\":{\"status\":\"ok\",\"percent\":1,\"resetsAt\":\"x\"}}}")
+    assert rejects_usage("{\"usage\":{\"rolling\":{\"status\":\"ok\",\"percent\":1.5,\"resetsAt\":\"x\"},\"weekly\":{\"status\":\"ok\",\"percent\":1,\"resetsAt\":\"x\"},\"monthly\":{\"status\":\"ok\",\"percent\":1,\"resetsAt\":\"x\"}}}")
+    assert rejects_usage("{\"usage\":{\"rolling\":{\"status\":\"ok\",\"percent\":1,\"resetsAt\":\"\"},\"weekly\":{\"status\":\"ok\",\"percent\":1,\"resetsAt\":\"x\"},\"monthly\":{\"status\":\"ok\",\"percent\":1,\"resetsAt\":\"x\"}}}")
+    assert rejects_usage("{\"usage\":{\"rolling\":{\"status\":\"ok\",\"percent\":-1,\"resetsAt\":\"x\"},\"weekly\":{\"status\":\"ok\",\"percent\":1,\"resetsAt\":\"x\"},\"monthly\":{\"status\":\"ok\",\"percent\":1,\"resetsAt\":\"x\"}}}")
+}
+
+test "parse_catalog normalizes real-shaped models, sorts by id and tolerates extra fields" {
+    let body: str = "{\"data\":[{\"id\":\"free\",\"name\":\"Free\",\"go\":{\"monthly_usage\":null}},{\"id\":\"z-muse-ember-1.1\",\"name\":\"Muse Ember 1.1\",\"go\":{\"monthly_usage\":{\"go\":60}},\"cost\":{\"text\":{\"input\":{\"price\":0.15},\"output\":{\"price\":0.6}}},\"featured\":true},{\"id\":\"deepseek-v4.1-flash\",\"name\":\"\",\"go\":{\"monthly_usage\":{\"go\":100,\"go-plus\":200,\"go-teams\":105,\"other\":9}},\"extra\":[1,2]}]}"
+    let c = parse_catalog(body)?
+    assert c.models.len() == 3u64
+    assert c.models[0].id == "deepseek-v4.1-flash"
+    assert c.models[0].name == "deepseek-v4.1-flash"
+    assert c.models[0].monthly_usage.go == .Some(100.0)
+    assert c.models[0].monthly_usage.go_plus == .Some(200.0)
+    assert c.models[0].monthly_usage.go_teams == .Some(105.0)
+    assert c.models[0].cost is .None
+    assert c.models[1].id == "free" && c.models[1].monthly_usage.go is .None
+    assert c.models[2].id == "z-muse-ember-1.1"
+    assert c.models[2].monthly_usage.go == .Some(60.0)
+    assert c.models[2].monthly_usage.go_plus is .None
+    assert c.models[2].cost is .Some(_)
+}
+
+test "parse_catalog rejects malformed catalogs" {
+    assert rejects_catalog("{}")
+    assert rejects_catalog("{\"data\":{}}")
+    assert rejects_catalog("{\"data\":[1]}")
+    assert rejects_catalog("{\"data\":[{\"name\":\"x\"}]}")
+    assert rejects_catalog("{\"data\":[{\"id\":\"\"}]}")
+    assert rejects_catalog("{\"data\":[{\"id\":\"a\"},{\"id\":\"a\"}]}")
+    assert rejects_catalog("{\"data\":[{\"id\":\"a\",\"name\":7}]}")
+    assert rejects_catalog("{\"data\":[{\"id\":\"a\",\"go\":{\"monthly_usage\":{\"go\":\"100\"}}}]}")
+    assert rejects_catalog("{\"data\":[{\"id\":\"a\",\"go\":{\"monthly_usage\":{\"go\":null}}}]}")
+    assert rejects_catalog("{\"data\":[{\"id\":\"a\",\"go\":{\"monthly_usage\":[]}}]}")
+}
+
+test "catalog_empty_guard only rejects unexpected empty catalogs" {
+    let non_empty: CatalogSnapshot = CatalogSnapshot { models: [model("a", "A", .Some(1.0), .None, .None, "")] }
+    let empty: CatalogSnapshot = CatalogSnapshot { models: [] }
+    assert catalog_empty_guard(.Some(non_empty.clone()), empty)
+    assert !catalog_empty_guard(.Some(empty.clone()), empty.clone())
+    assert !catalog_empty_guard(.None, empty)
+    assert !catalog_empty_guard(.Some(non_empty.clone()), non_empty.clone())
+}
+
+test "diff_catalog orders events by id and emits credit before price" {
+    let cost_b: str = "{\"text\":{\"input\":{\"price\":0.15,\"cache\":{\"read\":0.003}},\"output\":{\"price\":0.6}}}"
+    let cost_c_old: str = "{\"text\":{\"input\":{\"price\":0.5},\"output\":{\"price\":1.0}},\"multipliers\":[1,2]}"
+    let cost_c_new: str = "{\"multipliers\":[1,2,3],\"text\":{\"output\":{\"price\":1.0},\"input\":{\"price\":0.5}}}"
+    let old: CatalogSnapshot = CatalogSnapshot { models: [
+        model("a-removed", "A Removed", .Some(10.0), .None, .None, "")
+        model("b-credit", "B Credit", .Some(60.0), .Some(200.0), .None, cost_b)
+        model("c-price", "C Price", .Some(50.0), .None, .None, cost_c_old)
+        model("d-silent", "D Silent", .Some(5.0), .None, .None, "{\"a\":1}")
+        model("e-ignored", "E Ignored", .Some(7.0), .None, .None, "")
+        model("z-both", "Z Both", .Some(60.0), .None, .None, "{\"price\":1}")
+    ] }
+    let new: CatalogSnapshot = CatalogSnapshot { models: [
+        model("z-both", "Z Both New", .Some(100.0), .None, .None, "{\"price\":2}")
+        model("b-credit", "B Credit", .Some(100.0), .Some(200.0), .Some(105.0), cost_b)
+        model("c-price", "C Price", .Some(50.0), .None, .None, cost_c_new)
+        model("d-silent", "D Silent Renamed", .Some(5.0), .None, .None, "{\"a\":1}")
+        model("e-ignored", "E Ignored", .Some(7.0), .None, .None, "")
+        model("f-added", "F Added", .Some(20.0), .None, .None, "")
+    ] }
+    let evs = diff_catalog(old, new, 1700000000u64, 10u64)
+    assert evs.len() == 6u64
+    assert evs[0].kind is .Removed && evs[0].model_id == "a-removed" && evs[0].model_name == "A Removed" && evs[0].seq == 10u64
+    assert evs[1].kind is .CreditChanged && evs[1].model_id == "b-credit" && evs[1].seq == 11u64
+    assert evs[1].changes.len() == 2u64
+    assert evs[1].changes[0].plan is .Go && evs[1].changes[0].old == .Some(60.0) && evs[1].changes[0].new == .Some(100.0)
+    assert evs[1].changes[1].plan is .GoTeams && evs[1].changes[1].old is .None && evs[1].changes[1].new == .Some(105.0)
+    assert evs[2].kind is .PriceChanged && evs[2].model_id == "c-price" && evs[2].changes.len() == 0u64
+    assert evs[3].kind is .Added && evs[3].model_id == "f-added" && evs[3].model_name == "F Added"
+    assert evs[4].kind is .CreditChanged && evs[4].model_id == "z-both" && evs[4].model_name == "Z Both New"
+    assert evs[4].changes[0].plan is .Go && evs[4].changes[0].old == .Some(60.0) && evs[4].changes[0].new == .Some(100.0)
+    assert evs[5].kind is .PriceChanged && evs[5].model_id == "z-both"
+}
+
+test "diff_catalog ignores name-only, description and featured changes" {
+    let old: CatalogSnapshot = CatalogSnapshot { models: [
+        model("m", "Old Name", .Some(1.0), .None, .None, "{\"price\":1}")
+    ] }
+    let new: CatalogSnapshot = CatalogSnapshot { models: [
+        model("m", "New Name", .Some(1.0), .None, .None, "{\"price\":1.000}")
+    ] }
+    let evs = diff_catalog(old, new, 42u64, 1u64)
+    assert evs.len() == 0u64
+}
+
+test "cost_eq compares structurally: object key order is irrelevant, arrays are ordered" {
+    assert cost_eq(.Some(jv("{\"a\":1,\"b\":{\"x\":[1,2]}}")), .Some(jv("{\"b\":{\"x\":[1,2]},\"a\":1.0}")))
+    assert !cost_eq(.Some(jv("{\"a\":[1,2]}")), .Some(jv("{\"a\":[2,1]}")))
+    assert !cost_eq(.None, .Some(jv("{\"a\":1}")))
+    assert !cost_eq(.Some(jv("{\"a\":1}")), .None)
+    assert cost_eq(.None, .None)
+}
+
+test "baseline is silent and the next identical fetch produces no events" {
+    let c = parse_catalog("{\"data\":[{\"id\":\"a\",\"name\":\"A\",\"go\":{\"monthly_usage\":{\"go\":100}}}]}")?
+    let s0 = apply_catalog_fetch(fresh_state(), c.clone(), 1000u64)
+    assert s0.events.len() == 0u64
+    assert s0.next_seq == 1u64
+    assert s0.ack_seq == 0u64
+    assert s0.catalog is .Some(_)
+    match s0.catalog {
+        .Some(cat) => assert cat.fetched_at == 1000u64 && cat.models.len() == 1u64
+        .None => assert false
+    }
+    let s1 = apply_catalog_fetch(s0, c, 2000u64)
+    assert s1.events.len() == 0u64
+    assert s1.next_seq == 1u64
+    match s1.catalog {
+        .Some(cat) => assert cat.fetched_at == 2000u64
+        .None => assert false
+    }
+}
+
+test "apply_catalog_fetch assigns consecutive seq, updates catalog and keeps ack_seq" {
+    let old: PersistedState = PersistedState {
+        schema_version: 1u32
+        next_seq: 5u64
+        ack_seq: 4u64
+        catalog: .Some(CatalogSnapshot { models: [model("a", "A", .Some(1.0), .None, .None, "")] })
+        events: []
+    }
+    let new: CatalogSnapshot = CatalogSnapshot { models: [model("a", "A", .Some(2.0), .None, .None, "")]
+    }
+    let s = apply_catalog_fetch(old, new, 123u64)
+    assert s.events.len() == 1u64
+    assert s.events[0].seq == 5u64 && s.events[0].detected_at == 123u64
+    assert s.events[0].kind is .CreditChanged
+    assert s.next_seq == 6u64
+    assert s.ack_seq == 4u64
+    match s.catalog {
+        .Some(c) => assert c.fetched_at == 123u64 && c.models[0].monthly_usage.go == .Some(2.0)
+        .None => assert false
+    }
+}
+
+test "retention keeps only the 50 highest seq events" {
+    let old_models: Vec<ModelRecord> = Vec.new<ModelRecord>()
+    let new_models: Vec<ModelRecord> = Vec.new<ModelRecord>()
+    let i: u64 = 0u64
+    while i < 55u64 {
+        let id: str = if i < 10u64 { "0$i" } else { "$i" }
+        old_models.push(model(id.clone(), id.clone(), .Some(1.0), .None, .None, ""))
+        new_models.push(model(id, id, .Some(2.0), .None, .None, ""))
+        i += 1u64
+    }
+    let old: PersistedState = PersistedState {
+        schema_version: 1u32
+        next_seq: 1u64
+        ack_seq: 0u64
+        catalog: .Some(CatalogSnapshot { models: old_models })
+        events: []
+    }
+    let s = apply_catalog_fetch(old, CatalogSnapshot { models: new_models }, 9u64)
+    assert s.events.len() == 50u64
+    assert s.events[0].seq == 6u64
+    assert s.events[49].seq == 55u64
+    assert s.next_seq == 56u64
+    assert s.ack_seq == 0u64
+}
+
+test "state encode/decode round-trips populated and empty states" {
+    let example: PersistedState = PersistedState {
+        schema_version: 1u32
+        next_seq: 2u64
+        ack_seq: 0u64
+        catalog: .Some(CatalogSnapshot {
+            fetched_at: 1766540000u64
+            models: [ModelRecord {
+                id: "muse-ember-1.1"
+                name: "Muse Ember 1.1"
+                monthly_usage: PlanValues { go: .Some(100.0), go_plus: .None, go_teams: .None }
+                cost: .None
+            }]
+        })
+        events: [CatalogEvent {
+            seq: 1u64
+            detected_at: 1766540000u64
+            kind: .CreditChanged
+            model_id: "muse-ember-1.1"
+            model_name: "Muse Ember 1.1"
+            changes: [Change { plan: .Go, old: .Some(60.0), new: .Some(100.0) }]
+        }]
+    }
+    let text = encode_state(example.clone())
+    let back = must_decode(text)?
+    assert back.next_seq == example.next_seq && back.ack_seq == example.ack_seq
+    assert back.events.len() == 1u64 && back.events[0].seq == 1u64
+    assert back.events[0].kind is .CreditChanged && back.events[0].changes[0].plan is .Go
+    assert back.events[0].changes[0].old == .Some(60.0) && back.events[0].changes[0].new == .Some(100.0)
+    match back.catalog {
+        .Some(c) => {
+            assert c.fetched_at == 1766540000u64 && c.models.len() == 1u64
+            assert c.models[0].id == "muse-ember-1.1" && c.models[0].monthly_usage.go == .Some(100.0)
+            assert c.models[0].cost is .None
+        }
+        .None => assert false
+    }
+    let empty_text = encode_state(fresh_state())
+    assert empty_text == "{\"schema_version\":1,\"next_seq\":1,\"ack_seq\":0,\"catalog\":null,\"events\":[]}"
+    let empty_back = must_decode(empty_text)?
+    assert empty_back.next_seq == 1u64 && empty_back.ack_seq == 0u64 && empty_back.events.len() == 0u64 && empty_back.catalog is .None
+    let round = encode_state(empty_back)
+    assert round == empty_text
+}
+
+priv fn must_decode(text: str) -> PersistedState fails { ParseError } {
+    match decode_state(text) {
+        .Some(s) => s
+        .None => fail ParseError {}
+    }
+}
+
+test "decode_state rejects wrong schema, ordering, limits and unknown kinds" {
+    assert decode_state("garbage") is .None
+    assert decode_state("[]") is .None
+    assert decode_state("{\"schema_version\":2,\"next_seq\":1,\"ack_seq\":0,\"catalog\":null,\"events\":[]}") is .None
+    assert decode_state("{\"schema_version\":1,\"next_seq\":1,\"ack_seq\":1,\"catalog\":null,\"events\":[]}") is .None
+    assert decode_state("{\"schema_version\":1,\"next_seq\":0,\"ack_seq\":0,\"catalog\":null,\"events\":[]}") is .None
+    assert decode_state("{\"schema_version\":1,\"next_seq\":2,\"ack_seq\":0,\"catalog\":null,\"events\":[{\"seq\":2,\"detected_at\":1,\"kind\":\"added\",\"model_id\":\"a\",\"model_name\":\"A\",\"changes\":[]}]}") is .None
+    assert decode_state("{\"schema_version\":1,\"next_seq\":3,\"ack_seq\":0,\"catalog\":null,\"events\":[{\"seq\":2,\"detected_at\":1,\"kind\":\"added\",\"model_id\":\"a\",\"model_name\":\"A\",\"changes\":[]},{\"seq\":2,\"detected_at\":1,\"kind\":\"added\",\"model_id\":\"b\",\"model_name\":\"B\",\"changes\":[]}]}") is .None
+    assert decode_state("{\"schema_version\":1,\"next_seq\":2,\"ack_seq\":0,\"catalog\":null,\"events\":[{\"seq\":1,\"detected_at\":1,\"kind\":\"renamed\",\"model_id\":\"a\",\"model_name\":\"A\",\"changes\":[]}]}") is .None
+    assert decode_state("{\"schema_version\":1,\"next_seq\":2,\"ack_seq\":0,\"catalog\":null,\"events\":[{\"seq\":1,\"detected_at\":1,\"kind\":\"credit_changed\",\"model_id\":\"a\",\"model_name\":\"A\",\"changes\":[{\"plan\":\"enterprise\",\"old\":1,\"new\":2}]}]}") is .None
+    let many: str = "{\"schema_version\":1,\"next_seq\":52,\"ack_seq\":0,\"catalog\":null,\"events\":["
+    let i: u64 = 1u64
+    while i <= 51u64 {
+        let comma: str = if i > 1u64 { "," } else { "" }
+        many.push("$comma{\"seq\":$i,\"detected_at\":1,\"kind\":\"added\",\"model_id\":\"m$i\",\"model_name\":\"M$i\",\"changes\":[]}")
+        i += 1u64
+    }
+    many.push("]}")
+    assert decode_state(many) is .None
+}
+
+test "decode_state accepts a valid state with 50 events and rejects a missing field" {
+    let base: str = "{\"schema_version\":1,\"next_seq\":3,\"ack_seq\":2,\"catalog\":null,\"events\":[{\"seq\":1,\"detected_at\":1,\"kind\":\"price_changed\",\"model_id\":\"m\",\"model_name\":\"M\",\"changes\":[]},{\"seq\":2,\"detected_at\":2,\"kind\":\"added\",\"model_id\":\"n\",\"model_name\":\"N\",\"changes\":[]}]}"
+    let st = must_decode(base)?
+    assert st.ack_seq == 2u64 && st.events.len() == 2u64 && st.events[1].seq == 2u64
+    assert decode_state("{\"schema_version\":1,\"next_seq\":1,\"ack_seq\":0,\"events\":[]}") is .None
+    assert decode_state("{\"schema_version\":1,\"next_seq\":1,\"ack_seq\":0,\"catalog\":null}") is .None
+}

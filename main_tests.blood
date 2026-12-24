@@ -1,0 +1,184 @@
+namespace opencode_go_widget_blood
+
+test "UI messages schedule the recurring tick, mark events seen and quit cleanly" {
+    let evs: Vec<CatalogEvent> = [
+        CatalogEvent { seq: 1u64, detected_at: 1u64, kind: .Added, model_id: "a", model_name: "A", changes: [] }
+        CatalogEvent { seq: 2u64, detected_at: 2u64, kind: .Added, model_id: "b", model_name: "B", changes: [] }
+    ]
+    let visao: std.sync.Shared<std.sync.Mutex<Visao>> = std.sync.Shared.new_mutex<Visao>(Visao {
+        catalog: CatalogView { next_seq: 3u64, ack_seq: 0u64, events: evs }
+    })
+    let s: UiState = UiState {}
+    let cmds = on_msg(mut s, .Start, ui.Cmds.new<Msg>(), visao)
+    assert s.started
+    assert ui.Cmds.len(cmds) == 1u64
+    match ui.Cmds.pop(mut cmds) {
+        .Some(ui.Effect.After { delay_ns, msg }) => assert delay_ns == 1_000_000_000u64 && msg is .Tick
+        _ => assert false
+    }
+    let cmds2 = on_msg(mut s, .Start, ui.Cmds.new<Msg>(), visao)
+    assert ui.Cmds.is_empty(cmds2)
+
+    let cmds3 = on_msg(mut s, .Tick, cmds2, visao)
+    assert s.ticks == 1u64 && ui.Cmds.len(cmds3) == 1u64
+    match ui.Cmds.pop(mut cmds3) {
+        .Some(ui.Effect.After { delay_ns, msg }) => assert delay_ns == 1_000_000_000u64 && msg is .Tick
+        _ => assert false
+    }
+
+    let cmds4 = on_msg(mut s, .MarkSeen, cmds3, visao)
+    assert ui.Cmds.is_empty(cmds4)
+    std.sync.Shared.with_mutex<Visao, ()>(visao, { mut v: Visao =>
+        assert v.catalog.ack_seq == 2u64 && v.ack_dirty && !v.quit
+        assert unread_count(v.catalog.ack_seq, v.catalog.events.clone()) == 0u64
+    })
+
+    let cmds5 = on_msg(mut s, .Close, cmds4, visao)
+    assert ui.Cmds.len(cmds5) == 1u64
+    match ui.Cmds.pop(mut cmds5) {
+        .Some(ui.Effect.Quit) => ()
+        _ => assert false
+    }
+    std.sync.Shared.with_mutex<Visao, ()>(visao, { mut v: Visao =>
+        assert v.quit
+    })
+    std.sync.Shared.release_mutex(visao)
+}
+
+test "OpenSettings requests the setup dialog and stops the HUD loop" {
+    let visao: std.sync.Shared<std.sync.Mutex<Visao>> = std.sync.Shared.new_mutex<Visao>(Visao {})
+    let cmds = on_msg(mut UiState {}, .OpenSettings, ui.Cmds.new<Msg>(), visao)
+    assert ui.Cmds.len(cmds) == 1u64
+    match ui.Cmds.pop(mut cmds) {
+        .Some(ui.Effect.Quit) => ()
+        _ => assert false
+    }
+    std.sync.Shared.with_mutex<Visao, ()>(visao, { mut v: Visao =>
+        assert v.reopen_settings && !v.quit
+    })
+    std.sync.Shared.release_mutex(visao)
+}
+
+test "on_setup updates shared setup state and quits only when closing" {
+    let setup: std.sync.Shared<std.sync.Mutex<SetupState>> = std.sync.Shared.new_mutex<SetupState>(SetupState { has_saved: true })
+    let cmds = on_setup(setup, .Edited("abc"), ui.Cmds.new<SetupMsg>())
+    assert ui.Cmds.is_empty(cmds)
+    std.sync.Shared.with_mutex<SetupState, ()>(setup, { mut x: SetupState =>
+        assert x.draft == "abc" && !x.saved && !x.error
+    })
+    let cmds2 = on_setup(setup, .Save, cmds)
+    assert ui.Cmds.len(cmds2) == 1u64
+    match ui.Cmds.pop(mut cmds2) {
+        .Some(ui.Effect.Quit) => ()
+        _ => assert false
+    }
+    std.sync.Shared.with_mutex<SetupState, ()>(setup, { mut x: SetupState =>
+        assert x.saved && x.draft == "abc" && !x.error
+    })
+    let bad: std.sync.Shared<std.sync.Mutex<SetupState>> = std.sync.Shared.new_mutex<SetupState>(SetupState { draft: "bad key" })
+    let cmds3 = on_setup(bad, .Save, ui.Cmds.new<SetupMsg>())
+    assert ui.Cmds.is_empty(cmds3)
+    std.sync.Shared.with_mutex<SetupState, ()>(bad, { mut x: SetupState =>
+        assert x.error && !x.saved
+    })
+    let cmds4 = on_setup(bad, .Cancel, cmds3)
+    assert ui.Cmds.len(cmds4) == 1u64
+    match ui.Cmds.pop(mut cmds4) {
+        .Some(ui.Effect.Quit) => ()
+        _ => assert false
+    }
+    std.sync.Shared.release_mutex(setup)
+    std.sync.Shared.release_mutex(bad)
+}
+
+
+test "ToggleCompact and OpacityPct update prefs and request resize without quitting" {
+    let visao: std.sync.Shared<std.sync.Mutex<Visao>> = std.sync.Shared.new_mutex<Visao>(Visao {})
+    let cmds = on_msg(mut UiState {}, .ToggleCompact, ui.Cmds.new<Msg>(), visao)
+    assert ui.Cmds.is_empty(cmds)
+    std.sync.Shared.with_mutex<Visao, ()>(visao, { mut v: Visao =>
+        assert v.prefs.compact && v.prefs_dirty && v.resize_pending && v.prefs_rev == 1u64
+    })
+    let cmds2 = on_msg(mut UiState {}, .OpacityPct(80u64), cmds, visao)
+    assert ui.Cmds.is_empty(cmds2)
+    std.sync.Shared.with_mutex<Visao, ()>(visao, { mut v: Visao =>
+        assert v.prefs.opacity == 0.8 && v.prefs_dirty && v.prefs_rev == 2u64 && v.resize_pending
+    })
+    // Same rounded percentage is a no-op; low values clamp to OPACITY_MIN.
+    let cmds3 = on_msg(mut UiState {}, .OpacityPct(80u64), cmds2, visao)
+    assert ui.Cmds.is_empty(cmds3)
+    std.sync.Shared.with_mutex<Visao, ()>(visao, { mut v: Visao => assert v.prefs_rev == 2u64 })
+    let cmds4 = on_msg(mut UiState {}, .OpacityPct(5u64), cmds3, visao)
+    assert ui.Cmds.is_empty(cmds4)
+    std.sync.Shared.with_mutex<Visao, ()>(visao, { mut v: Visao =>
+        assert v.prefs.opacity == OPACITY_MIN && v.prefs_rev == 3u64
+    })
+    // Toggling back flips compact off.
+    let _ = on_msg(mut UiState {}, .ToggleCompact, cmds4, visao)
+    std.sync.Shared.with_mutex<Visao, ()>(visao, { mut v: Visao => assert !v.prefs.compact })
+    std.sync.Shared.release_mutex(visao)
+}
+
+test "drag moves and clamps the saved position, persists prefs and requests reopen" {
+    let visao: std.sync.Shared<std.sync.Mutex<Visao>> = std.sync.Shared.new_mutex<Visao>(Visao {
+        screen_w: 1920i32
+        screen_h: 1080i32
+    })
+    let st: UiState = UiState {}
+    let cmds = on_msg(mut st, .DragStart, ui.Cmds.new<Msg>(), visao)
+    assert ui.Cmds.is_empty(cmds) && st.drag_active
+    assert st.drag_base_x == 1920 - 360 - EDGE_MARGIN && st.drag_base_y == 1080 - 512 - EDGE_MARGIN
+    let _ = on_msg(mut st, .DragMove(-100, -50), cmds, visao)
+    let cmds2 = on_msg(mut st, .DragEnd(-100, -50), ui.Cmds.new<Msg>(), visao)
+    assert !st.drag_active
+    assert ui.Cmds.len(cmds2) == 1u64
+    match ui.Cmds.pop(mut cmds2) {
+        .Some(ui.Effect.Quit) => ()
+        _ => assert false
+    }
+    std.sync.Shared.with_mutex<Visao, ()>(visao, { mut v: Visao =>
+        assert v.prefs.x == .Some(1920 - 360 - EDGE_MARGIN - 100)
+        assert v.prefs.y == .Some(1080 - 512 - EDGE_MARGIN - 50)
+        assert v.prefs_dirty && v.prefs_rev == 1u64 && v.reopen_move && !v.drag_active
+    })
+    std.sync.Shared.release_mutex(visao)
+
+    // A second drag clamps to the screen bounds.
+    let visao2: std.sync.Shared<std.sync.Mutex<Visao>> = std.sync.Shared.new_mutex<Visao>(Visao {
+        prefs: UiPrefs { x: .Some(100), y: .Some(100) }
+        screen_w: 1920i32
+        screen_h: 1080i32
+    })
+    let st2: UiState = UiState {}
+    let _ = on_msg(mut st2, .DragStart, ui.Cmds.new<Msg>(), visao2)
+    assert st2.drag_base_x == 100 && st2.drag_base_y == 100
+    let cmds3 = on_msg(mut st2, .DragEnd(5000, 5000), ui.Cmds.new<Msg>(), visao2)
+    assert ui.Cmds.len(cmds3) == 1u64
+    std.sync.Shared.with_mutex<Visao, ()>(visao2, { mut v: Visao =>
+        assert v.prefs.x == .Some(1920 - 360 - MOVE_MARGIN)
+        assert v.prefs.y == .Some(1080 - 512 - MOVE_MARGIN)
+        assert v.reopen_move && v.prefs_dirty
+    })
+    std.sync.Shared.release_mutex(visao2)
+}
+
+test "a zero-distance drag and DragCancel do not persist or quit" {
+    let visao: std.sync.Shared<std.sync.Mutex<Visao>> = std.sync.Shared.new_mutex<Visao>(Visao {
+        prefs: UiPrefs { x: .Some(200), y: .Some(200) }
+        screen_w: 1920i32
+        screen_h: 1080i32
+    })
+    let st: UiState = UiState {}
+    let cmds = on_msg(mut st, .DragStart, ui.Cmds.new<Msg>(), visao)
+    let cmds2 = on_msg(mut st, .DragEnd(0, 0), cmds, visao)
+    assert ui.Cmds.is_empty(cmds2) && !st.drag_active
+    std.sync.Shared.with_mutex<Visao, ()>(visao, { mut v: Visao =>
+        assert v.prefs.x == .Some(200) && v.prefs.y == .Some(200) && !v.prefs_dirty && !v.reopen_move
+    })
+    let _ = on_msg(mut st, .DragStart, ui.Cmds.new<Msg>(), visao)
+    assert st.drag_active
+    let cmds3 = on_msg(mut st, .DragCancel, ui.Cmds.new<Msg>(), visao)
+    assert ui.Cmds.is_empty(cmds3) && !st.drag_active
+    std.sync.Shared.with_mutex<Visao, ()>(visao, { mut v: Visao => assert !v.drag_active && !v.reopen_move })
+    std.sync.Shared.release_mutex(visao)
+}

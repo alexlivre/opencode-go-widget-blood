@@ -1,0 +1,444 @@
+/// Pure widget rendering: full and compact dashboards, quota cards, catalog changes and
+/// the API-key setup dialog.
+namespace opencode_go_widget_blood
+
+const METER_LABELS: [str; 3] = ["5 horas", "Semanal", "Mensal"]
+const METER_ACCENTS: [u32; 3] = [0x38bdf8u32, 0xa78bfau32, 0x34d399u32]
+
+// Deep slate palette with translucent surfaces driven by the saved opacity preference.
+const C_BG: u32 = 0x0b1220u32
+const C_CARD: u32 = 0x162238u32
+const C_CARD_STRONG: u32 = 0x1d2d4bu32
+const C_TEXT: u32 = 0xf8fafcu32
+const C_MUTED: u32 = 0x94a3b8u32
+const C_SUBTLE: u32 = 0x64748bu32
+const C_DANGER: u32 = 0xf87171u32
+const C_AMBER: u32 = 0xfbbf24u32
+const C_GREEN: u32 = 0x34d399u32
+const C_SKY: u32 = 0x38bdf8u32
+
+const COMPACT_HALF_W: f32 = 148.0
+
+priv fn ui_color(rgb: u32, alpha: f32) -> ui.Color {
+    ui.Color.from_rgb(rgb, ui.clamp01(alpha))
+}
+
+priv fn update_text(at: Option<u64>) -> str {
+    match at {
+        .Some(secs) => format_utc(secs)
+        .None => "nunca"
+    }
+}
+
+priv fn draw_meter_bar(mut v: ui.View<Msg>, ix: u64, percent: u8, fill_rgb: u32, op: f32, height: f32) {
+    let clamped: f32 = ui.clamp01(percent.to_f32() / 100.0)
+    let rest: f32 = 1.0 - clamped
+    let track_st = v.style(ui.Style {
+        corners: .Capsule
+        bg: .Some(ui_color(0xffffffu32, 0.11 * op + 0.03))
+        clip_children: true
+    })
+    let fill_st = v.style(ui.Style {
+        corners: .Capsule
+        bg: .Some(ui_color(fill_rgb, 1.0))
+        opacity: if clamped > 0.0 { 1.0 } else { 0.0 }
+    })
+    let cols: [ui.GridTrack; 2] = if clamped <= 0.0 {
+        [.Fixed { pt: 0.0 }, .Fr { n: 1.0 }]
+    } else if rest <= 0.0 {
+        [.Fr { n: 1.0 }, .Fixed { pt: 0.0 }]
+    } else {
+        [.Fr { n: clamped }, .Fr { n: rest }]
+    }
+    v.grid("bar-${ix}", ui.Box { w: .Fill, h: .Fixed { pt: height }, style: track_st }, cols, |mut v| {
+        v.col("fill-${ix}", ui.Box { w: .Fill, h: .Fill, style: fill_st }, |mut _v| {})
+        v.spacer("rest-${ix}", .Fill, .Fixed { pt: height })
+    })
+}
+
+priv fn draw_meter(mut v: ui.View<Msg>, ix: u64, label: str, meter: Meter, accent_rgb: u32, op: f32) {
+    let limit: bool = status_is_limit(meter)
+    let fill_rgb: u32 = if limit { C_DANGER } else { accent_rgb }
+    let label_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD), color: .Some(ui_color(C_TEXT, 1.0)) })
+    let small_st = v.style(ui.Style { font: ui.Font.sized(10.0, ui.FACE_REGULAR), color: .Some(ui_color(C_MUTED, 1.0)) })
+    let limit_st = v.style(ui.Style { font: ui.Font.sized(9.5, ui.FACE_SEMIBOLD), color: .Some(ui_color(C_DANGER, 1.0)) })
+    let pct_st = v.style(ui.Style { font: ui.Font.sized(17.0, ui.FACE_SEMIBOLD), color: .Some(ui_color(C_TEXT, 1.0)) })
+    let dot_st = v.style(ui.Style { corners: .Circle, bg: .Some(ui_color(fill_rgb, 1.0)) })
+    let card_st = v.style(ui.Style {
+        bg: .Some(ui_color(C_CARD, 0.82 * op))
+        border_w: 1.0
+        border: .Some(ui_color(0xffffffu32, 0.10 * op + 0.015))
+        radius: 12.0
+        pad: ui.Insets.xy(12.0, 10.0)
+    })
+    v.col("m-${ix}", ui.Box { w: .Fill, h: .Hug, gap: 5.0, style: card_st }) { mut v =>
+        v.row("mh-${ix}", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 7.0 }) { mut v =>
+            v.rect("dot-${ix}", ui.Box { w: .Fixed { pt: 7.0 }, h: .Fixed { pt: 7.0 }, style: dot_st })
+            v.text("label-${ix}", label, label_st)
+            if limit { v.text("limit-${ix}", "LIMITE", limit_st) }
+            v.text("status-${ix}", meter.status, small_st)
+            v.space()
+            v.text("pct-${ix}", "${meter.percent}%", pct_st)
+        }
+        draw_meter_bar(mut v, ix, meter.percent, fill_rgb, op, 6.0)
+        v.text("reset-${ix}", "Reseta: ${format_resets(meter.resets_at)}", small_st)
+    }
+}
+
+priv fn draw_meter_compact(mut v: ui.View<Msg>, ix: u64, label: str, meter: Meter, accent_rgb: u32, op: f32, w: ui.Sizing) {
+    let limit: bool = status_is_limit(meter)
+    let fill_rgb: u32 = if limit { C_DANGER } else { accent_rgb }
+    let label_st = v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_SEMIBOLD), color: .Some(ui_color(C_TEXT, 1.0)) })
+    let pct_st = v.style(ui.Style { font: ui.Font.sized(15.5, ui.FACE_SEMIBOLD), color: .Some(ui_color(C_TEXT, 1.0)) })
+    let dot_st = v.style(ui.Style { corners: .Circle, bg: .Some(ui_color(fill_rgb, 1.0)) })
+    let card_st = v.style(ui.Style {
+        bg: .Some(ui_color(C_CARD_STRONG, 0.82 * op))
+        border_w: 1.0
+        border: .Some(ui_color(0xffffffu32, 0.11 * op + 0.015))
+        radius: 11.0
+        pad: ui.Insets.xy(9.0, 8.0)
+    })
+    v.col("m-${ix}", ui.Box { w, h: .Hug, gap: 4.0, style: card_st }) { mut v =>
+        v.row("mh-${ix}", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 5.0 }) { mut v =>
+            v.rect("dot-${ix}", ui.Box { w: .Fixed { pt: 6.0 }, h: .Fixed { pt: 6.0 }, style: dot_st })
+            v.text("label-${ix}", label, label_st)
+            v.space()
+            v.text("pct-${ix}", "${meter.percent}%", pct_st)
+        }
+        draw_meter_bar(mut v, ix, meter.percent, fill_rgb, op, 5.0)
+    }
+}
+
+priv fn draw_move_button(mut v: ui.View<Msg>, active: bool, style: ui.kit.ButtonStyle) {
+    let label: str = if active { "Solte" } else { "Mover" }
+    ui.kit.button(mut v, "move-handle", label, style, .Dark, .Noop)
+    v.on_drag(|ev: ui.DragEvent| -> Option<Msg> {
+        let dx: i32 = std.f32.round(ev.dx).to_i32()
+        let dy: i32 = std.f32.round(ev.dy).to_i32()
+        match ev.kind {
+            .Start => .Some(.DragStart)
+            .Move => .Some(.DragMove(dx, dy))
+            .End => .Some(.DragEnd(dx, dy))
+            .Cancel => .Some(.DragCancel)
+        }
+    })
+}
+
+priv fn draw_header(mut v: ui.View<Msg>, view: Visao, compact: bool) {
+    let title_st = v.style(ui.Style {
+        font: ui.Font.sized(if compact { 13.0 } else { 15.5 }, ui.FACE_SEMIBOLD)
+        color: .Some(ui_color(C_TEXT, 1.0))
+    })
+    let sub_st = v.style(ui.Style {
+        font: ui.Font.sized(10.5, ui.FACE_REGULAR)
+        color: .Some(ui_color(C_MUTED, 1.0))
+    })
+    let has_problem: bool = view.quota.key_missing || view.quota.error is .Some(_) || view.catalog.error is .Some(_) || view.catalog.persist_error is .Some(_)
+    let dot_rgb: u32 = if has_problem { C_DANGER } else if view.quota.last_good is .Some(_) { C_GREEN } else { C_AMBER }
+    let dot_st = v.style(ui.Style { corners: .Circle, bg: .Some(ui_color(dot_rgb, 1.0)) })
+    let ghost = ui.kit.ButtonStyle { kind: .Ghost, size: .Sm, radius: 8.0, fill: false }
+    let gap: f32 = if compact { 4.0 } else { 6.0 }
+    v.row("header", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: if compact { 6.0 } else { 10.0 } }) { mut v =>
+        v.row("brand", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+            v.rect("status-dot", ui.Box { w: .Fixed { pt: 7.0 }, h: .Fixed { pt: 7.0 }, style: dot_st })
+            if compact {
+                v.text("brand-title", "Cota Go", title_st)
+            } else {
+                v.col("brand-text", ui.Box { w: .Hug, h: .Hug, gap: 0.0 }) { mut v =>
+                    v.text("brand-title", "Cota Go", title_st)
+                    v.text("brand-sub", "OpenCode Go", sub_st)
+                }
+            }
+        }
+        v.space()
+        v.row("header-actions", ui.Box { w: .Hug, h: .Hug, align: .Center, gap }) { mut v =>
+            draw_move_button(mut v, view.drag_active, ghost.clone())
+            ui.kit.button(mut v, "key-settings", "Chave", ghost.clone(), .Dark, .OpenSettings)
+            ui.kit.button(mut v, "compact-toggle", if compact { "Normal" } else { "Mini" }, ghost.clone(), .Dark, .ToggleCompact)
+            ui.kit.button(mut v, "close", "Fechar", ghost.clone(), .Dark, .Close)
+        }
+    }
+}
+
+priv fn draw_opacity_row(mut v: ui.View<Msg>, op: f32, label_st: ui.StyleId) {
+    let safe: f32 = clamp_opacity(op)
+    let pct: u64 = (safe * 100.0 + 0.5).to_u64()
+    let spec: ui.kit.SliderSpec = ui.kit.SliderSpec {
+        min: OPACITY_MIN
+        max: OPACITY_MAX
+        step: OPACITY_STEP
+        width: 190.0
+    }
+    v.row("opacity-row", ui.Box { w: .Fill, h: .Fixed { pt: 24.0 }, align: .Center, gap: 8.0 }) { mut v =>
+        v.text("opacity-label", "Opacidade", label_st)
+        v.space()
+        ui.kit.slider(mut v, "opacity-slider", "Opacidade", safe, spec, .Dark, |val: f32| -> Msg {
+            .OpacityPct((std.f32.round(val * 100.0)).to_u64())
+        })
+        v.text("opacity-pct", "${pct}%", label_st)
+    }
+}
+
+priv fn draw_catalog_card(mut v: ui.View<Msg>, view: Visao, op: f32) {
+    let t = ui.Theme.dark()
+    let h2 = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_SEMIBOLD), color: .Some(ui_color(C_TEXT, 1.0)) })
+    let body_st = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_REGULAR), color: .Some(ui_color(C_TEXT, 1.0)) })
+    let muted_st = v.style(ui.Style { font: ui.Font.sized(10.0, ui.FACE_REGULAR), color: .Some(ui_color(C_MUTED, 1.0)) })
+    let alert_st = v.style(ui.Style { font: ui.Font.sized(10.5, ui.FACE_MEDIUM), color: .Some(ui_color(C_DANGER, 1.0)) })
+    let warm_st = v.style(ui.Style { font: ui.Font.sized(10.5, ui.FACE_SEMIBOLD), color: .Some(ui_color(C_AMBER, 1.0)) })
+    let seen_style = ui.kit.ButtonStyle {
+        kind: .Primary
+        size: .Sm
+        radius: 8.0
+        fill: true
+        disabled: unread_count(view.catalog.ack_seq, view.catalog.events.clone()) == 0u64
+    }
+    let catalog_st = v.style(ui.Style {
+        bg: .Some(ui_color(C_CARD, 0.82 * op))
+        border_w: 1.0
+        border: .Some(ui_color(0xffffffu32, 0.10 * op + 0.015))
+        radius: 12.0
+        pad: ui.Insets.xy(12.0, 10.0)
+    })
+    let qv: QuotaView = view.quota.clone()
+    let cv: CatalogView = view.catalog.clone()
+    let unread: u64 = unread_count(cv.ack_seq, cv.events.clone())
+    v.col("catalog", ui.Box { w: .Fill, h: .Fill, gap: 6.0, style: catalog_st }) { mut v =>
+        v.row("catalog-head", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+            v.text("catalog-title", "Mudanças no catálogo", h2)
+            v.space()
+            let verified: str = match cv.last_success_at {
+                .Some(secs) => "Verificado ${format_utc(secs)}"
+                .None => "Verificando catálogo…"
+            }
+            v.text("catalog-verified", verified, muted_st)
+        }
+        match cv.error {
+            .Some(err) => v.text("catalog-error", "Erro: ${err.message}", alert_st)
+            .None => ()
+        }
+        match cv.persist_error {
+            .Some(_) => v.text("catalog-persist", MSG_STATE_SAVE, alert_st)
+            .None => ()
+        }
+        if cv.events.len() == 0u64 {
+            v.text("no-events", "Nenhuma mudança registrada desde o baseline.", muted_st)
+        } else {
+            v.scroll("events", ui.Box { w: .Fill, h: .Fill, gap: 4.0 }, { mut v =>
+                let n: u64 = cv.events.len()
+                for k in 0..n {
+                    let idx: u64 = n - 1u64 - k
+                    let line: str = event_line(cv.events[idx].clone())
+                    v.text("ev-${k}", line, body_st)
+                }
+            })
+        }
+        v.row("actions", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+            if unread > 0u64 {
+                v.text("unread", "${unread} não lido(s)", warm_st)
+            } else {
+                v.space()
+            }
+            v.space()
+            ui.kit.button(mut v, "seen", "Visto", seen_style.clone(), .Dark, .MarkSeen)
+        }
+    }
+}
+
+priv fn draw_full(view: Visao, op: f32, mut v: ui.View<Msg>) {
+    let t = ui.Theme.dark()
+    let heading_st = v.style(ui.Style { font: ui.Font.sized(10.0, ui.FACE_REGULAR), color: .Some(ui_color(C_MUTED, 1.0)) })
+    let muted_st = v.style(ui.Style { font: ui.Font.sized(10.5, ui.FACE_REGULAR), color: .Some(ui_color(C_MUTED, 1.0)) })
+    let alert_st = v.style(ui.Style { font: ui.Font.sized(10.5, ui.FACE_MEDIUM), color: .Some(ui_color(C_DANGER, 1.0)) })
+    let stale_st = v.style(ui.Style { font: ui.Font.sized(10.5, ui.FACE_SEMIBOLD), color: .Some(ui_color(C_AMBER, 1.0)) })
+    let root_st = v.style(ui.Style {
+        bg: .Some(ui_color(C_BG, op))
+        radius: 16.0
+        border_w: 1.0
+        border: .Some(ui_color(0xffffffu32, 0.12 * op + 0.025))
+        pad: ui.Insets.all(14.0)
+        clip_children: true
+    })
+    let qv: QuotaView = view.quota.clone()
+    let _ = t
+    let _ = muted_st
+    let _ = heading_st
+    let _ = alert_st
+    let _ = stale_st
+    v.col("root", ui.Box { w: .Fill, h: .Fill, gap: 10.0, style: root_st }) { mut v =>
+        v.key(ui.KeyIn.Escape, ui.Mods {}, .Start)
+        draw_header(mut v, view, false)
+        v.col("quota", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+            if qv.key_missing {
+                v.text("quota-key", MSG_KEY_MISSING, alert_st)
+            } else {
+                match qv.last_good {
+                    .Some(q) => {
+                        let meters: [Meter; 3] = [q.rolling.clone(), q.weekly.clone(), q.monthly.clone()]
+                        for i in 0..3u64 {
+                            draw_meter(mut v, i, METER_LABELS[i], meters[i], METER_ACCENTS[i], op)
+                        }
+                    }
+                    .None => {
+                        if qv.error is .None {
+                            v.text("quota-loading", "Consultando cota…", muted_st)
+                        }
+                    }
+                }
+                match qv.error {
+                    .Some(err) => {
+                        v.text("quota-error", "Erro: ${err.message}", alert_st)
+                        v.text("quota-updated", "Última atualização: ${update_text(qv.last_success_at)}", muted_st)
+                        v.text("quota-stale", "desatualizado", stale_st)
+                    }
+                    .None => {
+                        if qv.last_good is .Some(_) {
+                            v.text("quota-updated", "Última atualização: ${update_text(qv.last_success_at)}", muted_st)
+                        }
+                    }
+                }
+            }
+        }
+        draw_catalog_card(mut v, view, op)
+        draw_opacity_row(mut v, op, heading_st)
+    }
+}
+
+priv fn draw_compact(view: Visao, op: f32, mut v: ui.View<Msg>) {
+    let label_st = v.style(ui.Style { font: ui.Font.sized(10.0, ui.FACE_REGULAR), color: .Some(ui_color(C_MUTED, 1.0)) })
+    let muted_st = v.style(ui.Style { font: ui.Font.sized(10.5, ui.FACE_REGULAR), color: .Some(ui_color(C_MUTED, 1.0)) })
+    let alert_st = v.style(ui.Style { font: ui.Font.sized(10.5, ui.FACE_MEDIUM), color: .Some(ui_color(C_DANGER, 1.0)) })
+    let warm_st = v.style(ui.Style { font: ui.Font.sized(10.5, ui.FACE_SEMIBOLD), color: .Some(ui_color(C_AMBER, 1.0)) })
+    let root_st = v.style(ui.Style {
+        bg: .Some(ui_color(C_BG, op))
+        radius: 16.0
+        border_w: 1.0
+        border: .Some(ui_color(0xffffffu32, 0.12 * op + 0.025))
+        pad: ui.Insets.all(12.0)
+        clip_children: true
+    })
+    let qv: QuotaView = view.quota.clone()
+    let cv: CatalogView = view.catalog.clone()
+    let unread: u64 = unread_count(cv.ack_seq, cv.events.clone())
+    let seen_style = ui.kit.ButtonStyle {
+        kind: .Primary
+        size: .Sm
+        radius: 8.0
+        fill: false
+        disabled: unread == 0u64
+    }
+    let state_st = v.style(ui.Style {
+        bg: .Some(ui_color(C_CARD, 0.82 * op))
+        border_w: 1.0
+        border: .Some(ui_color(0xffffffu32, 0.10 * op + 0.015))
+        radius: 11.0
+        pad: ui.Insets.xy(10.0, 9.0)
+    })
+    v.col("root", ui.Box { w: .Fill, h: .Fill, gap: 8.0, style: root_st }) { mut v =>
+        v.key(ui.KeyIn.Escape, ui.Mods {}, .Start)
+        draw_header(mut v, view, true)
+        v.col("quota", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+            if qv.key_missing {
+                v.col("quota-state", ui.Box { w: .Fill, h: .Hug, style: state_st }) { mut v =>
+                    v.text("quota-key", MSG_KEY_MISSING, alert_st)
+                }
+            } else {
+                match qv.last_good {
+                    .Some(q) => {
+                        draw_meter_compact(mut v, 0u64, METER_LABELS[0], q.rolling.clone(), METER_ACCENTS[0], op, .Fill)
+                        v.row("compact-row", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+                            draw_meter_compact(mut v, 1u64, METER_LABELS[1], q.weekly.clone(), METER_ACCENTS[1], op, .Fixed { pt: COMPACT_HALF_W })
+                            draw_meter_compact(mut v, 2u64, METER_LABELS[2], q.monthly.clone(), METER_ACCENTS[2], op, .Fixed { pt: COMPACT_HALF_W })
+                        }
+                    }
+                    .None => {
+                        if qv.error is .None {
+                            v.col("quota-state", ui.Box { w: .Fill, h: .Hug, style: state_st }) { mut v =>
+                                v.text("quota-loading", "Consultando cota…", muted_st)
+                            }
+                        }
+                    }
+                }
+                match qv.error {
+                    .Some(err) => {
+                        v.text("quota-error", "Erro: ${err.message}", alert_st)
+                    }
+                    .None => ()
+                }
+            }
+        }
+        v.row("compact-catalog", ui.Box { w: .Fill, h: .Fixed { pt: 26.0 }, align: .Center, gap: 8.0 }) { mut v =>
+            match cv.error {
+                .Some(err) => v.text("catalog-error", "Erro: ${err.message}", alert_st)
+                .None => match cv.persist_error {
+                    .Some(_) => v.text("catalog-persist", MSG_STATE_SAVE, alert_st)
+                    .None => if unread > 0u64 {
+                        v.text("unread", "${unread} mudança(s) no catálogo", warm_st)
+                        v.space()
+                        ui.kit.button(mut v, "seen", "Visto", seen_style.clone(), .Dark, .MarkSeen)
+                    } else {
+                        v.text("compact-ok", "Catálogo em dia", muted_st)
+                    }
+                }
+            }
+        }
+        draw_opacity_row(mut v, op, label_st)
+    }
+}
+
+/// Draws the complete widget from a snapshot of the shared view state.
+pub fn draw_widget(view: Visao, mut v: ui.View<Msg>) {
+    let op: f32 = clamp_opacity(view.prefs.opacity)
+    if view.prefs.compact {
+        draw_compact(view, op, mut v)
+    } else {
+        draw_full(view, op, mut v)
+    }
+}
+
+/// Draws the API-key setup dialog (standard window with normal keyboard focus).
+pub fn draw_setup(st: SetupState, mut v: ui.View<SetupMsg>) {
+    let t = ui.Theme.dark()
+    let root = v.style(ui.Style { bg: .Some(ui_color(C_BG, 1.0)), radius: 14.0, pad: ui.Insets.all(24.0) })
+    let h1 = v.style(ui.Style { font: ui.Font.sized(16.0, ui.FACE_SEMIBOLD), color: .Some(ui_color(C_TEXT, 1.0)) })
+    let help_st = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_REGULAR), color: .Some(ui_color(C_MUTED, 1.0)) })
+    let alert_st = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_MEDIUM), color: .Some(ui_color(C_DANGER, 1.0)) })
+    let field_st = v.style(ui.Style {
+        bg: .Some(ui_color(C_CARD_STRONG, 1.0))
+        radius: 8.0
+        border_w: 1.0
+        border: .Some(ui_color(0xffffffu32, 0.16))
+        pad: ui.Insets.xy(10.0, 6.0)
+        color: .Some(ui_color(C_TEXT, 1.0))
+        font: ui.Font.sized(12.0, ui.FACE_REGULAR)
+    })
+    let field_spec = ui.FieldSpec { w: .Fill, h: .Fixed { pt: 34.0 }, style: field_st }
+    let save_style = ui.kit.ButtonStyle { kind: .Primary, size: .Md, radius: 8.0, fill: false }
+    let cancel_style = ui.kit.ButtonStyle { kind: .Secondary, size: .Md, radius: 8.0, fill: false }
+    let clear_style = ui.kit.ButtonStyle { kind: .Danger, size: .Md, radius: 8.0, fill: false }
+    let src_text: str = if st.has_saved {
+        "Em uso: chave salva no widget"
+    } else if st.env_present {
+        "Em uso: variável de ambiente OPENCODE_API_KEY"
+    } else {
+        "Nenhuma chave configurada."
+    }
+    v.col("setup-root", ui.Box { w: .Fill, h: .Fill, gap: 10.0, style: root }) { mut v =>
+        v.key(ui.KeyIn.Escape, ui.Mods {}, .Cancel)
+        v.text("setup-title", "Chave da API — OpenCode Go Blood Widget", h1)
+        v.text("setup-source", src_text, help_st)
+        v.text("setup-help", "Cole a chave do OpenCode Go. Ela fica só neste computador, em arquivo api_key com permissão 0600, e é enviada apenas para /usage. A consulta ao catálogo não usa a chave.", help_st)
+        v.field("setup-key", "Cole a chave da API", mask_key(st.draft), field_spec, |move text| .Edited(move text))
+        if st.error {
+            v.text("setup-error", "Chave inválida. Use apenas caracteres visíveis ASCII, sem espaços.", alert_st)
+        }
+        v.row("setup-actions", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
+            if st.has_saved {
+                ui.kit.button(mut v, "setup-clear", "Remover chave salva", clear_style.clone(), .Dark, .Clear)
+            }
+            v.space()
+            ui.kit.button(mut v, "setup-cancel", "Cancelar", cancel_style.clone(), .Dark, .Cancel)
+            ui.kit.button(mut v, "setup-save", "Salvar", save_style.clone(), .Dark, .Save)
+        }
+    }
+}

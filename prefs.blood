@@ -1,0 +1,145 @@
+/// Locally persisted UI preferences (opacity, compact layout and saved screen position).
+/// Kept in a separate `ui_prefs.json` (never contains the API key).
+namespace opencode_go_widget_blood
+
+pub const PREFS_FILE_NAME: str = "ui_prefs.json"
+pub const PREFS_SCHEMA_VERSION: u32 = 1u32
+pub const OPACITY_MIN: f32 = 0.35
+pub const OPACITY_MAX: f32 = 1.0
+pub const OPACITY_DEFAULT: f32 = 0.92
+pub const OPACITY_STEP: f32 = 0.05
+pub const EDGE_MARGIN: i32 = 12
+pub const MOVE_MARGIN: i32 = 4
+
+@derive(Copy, Show)
+pub struct UiPrefs {
+    pub opacity: f32 = OPACITY_DEFAULT
+    pub compact: bool = false
+    pub x: Option<i32> = .None
+    pub y: Option<i32> = .None
+}
+
+pub fn clamp_opacity(v: f32) -> f32 {
+    if !std.f32.is_finite(v) { return OPACITY_DEFAULT }
+    if v < OPACITY_MIN { OPACITY_MIN } else if v > OPACITY_MAX { OPACITY_MAX } else { v }
+}
+
+pub fn opacity_from_pct(pct: u64) -> f32 {
+    clamp_opacity(pct.to_f32() / 100.0)
+}
+
+pub fn opacity_pct(p: UiPrefs) -> u64 {
+    (clamp_opacity(p.opacity) * 100.0 + 0.5).to_u64()
+}
+
+pub fn ui_prefs_path(state_dir: str) -> str {
+    "${state_dir}/${PREFS_FILE_NAME}"
+}
+
+/// Encodes preferences as compact JSON with an explicit schema version.
+pub fn encode_prefs(p: UiPrefs) -> str {
+    let ob = std.json.object()
+    ob.push("schema_version", std.json.Value.from_u64(PREFS_SCHEMA_VERSION.to_u64()))
+    let op: f32 = clamp_opacity(p.opacity)
+    ob.push("opacity", std.json.Value.from_f64(op.to_f64()))
+    ob.push("compact", .Bool { value: p.compact })
+    match p.x {
+        .Some(x) => ob.push("x", std.json.Value.from_i64(x.to_i64()))
+        .None => ob.push("x", .Null)
+    }
+    match p.y {
+        .Some(y) => ob.push("y", std.json.Value.from_i64(y.to_i64()))
+        .None => ob.push("y", .Null)
+    }
+    ob.finish().encode()
+}
+
+priv fn prefs_coord(root: std.json.Value, key: str) -> Option<Option<i32>> {
+    match root.get_view(key) {
+        .None => .Some(.None)
+        .Some(v) => if v.is_null() {
+            .Some(.None)
+        } else {
+            match v.as_i64() {
+                .Some(n) => if n < -1_000_000i64 || n > 1_000_000i64 { .None } else { .Some(.Some(n.to_i32())) }
+                .None => .None
+            }
+        }
+    }
+}
+
+/// Strict schema/type decode; invalid or foreign versions return `.None` (callers use defaults).
+pub fn decode_prefs(text: str) -> Option<UiPrefs> {
+    let root: std.json.Value = try { std.json.Value.parse(text)? } catch { _ => return .None }
+    if !root.is_object() { return .None }
+    let version: u64 = match root.get_view("schema_version") {
+        .Some(v) => match v.as_u64() { .Some(n) => n, .None => return .None }
+        .None => return .None
+    }
+    if version != PREFS_SCHEMA_VERSION.to_u64() { return .None }
+    let op: f32 = match root.get_view("opacity") {
+        .Some(v) => match v.as_f64() { .Some(x) => clamp_opacity(x.to_f32()), .None => return .None }
+        .None => return .None
+    }
+    let compact: bool = match root.get_view("compact") {
+        .Some(v) => match v.as_bool() { .Some(b) => b, .None => return .None }
+        .None => return .None
+    }
+    let x: Option<i32> = match prefs_coord(root, "x") { .None => return .None, .Some(v) => v }
+    let y: Option<i32> = match prefs_coord(root, "y") { .None => return .None, .Some(v) => v }
+    .Some(UiPrefs { opacity: op, compact, x, y })
+}
+
+/// Reads prefs; missing, unreadable or invalid files silently yield defaults (non-critical data).
+pub fn load_prefs(path: str) -> UiPrefs needs { std.sys.Fs } {
+    let exists: bool = try { std.sys.Fs.exists(path)? } catch { _ => false }
+    if !exists { return UiPrefs {} }
+    let text: str = try { std.sys.Fs.read_text(path)? } catch { _ => return UiPrefs {} }
+    match decode_prefs(text) {
+        .Some(p) => p
+        .None => UiPrefs {}
+    }
+}
+
+priv fn prefs_ensure_dir(parent: str, dir: str) -> bool needs { std.sys.Fs } {
+    let ready: bool = try { std.sys.Fs.exists(dir)? } catch { _ => false }
+    if ready { return true }
+    if parent.len > 0u64 {
+        let _ = try { std.sys.Fs.make_dir_all(parent)?; true } catch { _ => false }
+    }
+    let created: bool = try { std.sys.Fs.create_dir_mode(dir, 448u32)?; true } catch { _ => false }
+    if created { return true }
+    try { std.sys.Fs.exists(dir)? } catch { _ => false }
+}
+
+pub fn save_prefs(parent: str, dir: str, path: str, p: UiPrefs) -> bool needs { std.sys.Fs } {
+    if !prefs_ensure_dir(parent, dir) { return false }
+    let text: str = encode_prefs(p)
+    try { std.sys.write_text(path, text)?; true } catch { _ => false }
+}
+
+/// Clamps a window origin (logical points from the output's top-left) inside the screen.
+pub fn clamp_origin(x: i32, y: i32, screen_w: i32, screen_h: i32, win_w: i32, win_h: i32) -> (i32, i32) {
+    let cx: i32 = if screen_w > 0i32 && win_w > 0i32 {
+        let max_x: i32 = screen_w - win_w - MOVE_MARGIN
+        if max_x < 0i32 { 0i32 } else if x < MOVE_MARGIN { MOVE_MARGIN } else if x > max_x { max_x } else { x }
+    } else { x }
+    let cy: i32 = if screen_h > 0i32 && win_h > 0i32 {
+        let max_y: i32 = screen_h - win_h - MOVE_MARGIN
+        if max_y < 0i32 { 0i32 } else if y < MOVE_MARGIN { MOVE_MARGIN } else if y > max_y { max_y } else { y }
+    } else { y }
+    (cx, cy)
+}
+
+/// Current top-left origin: saved coordinates when present, otherwise the classic bottom-right
+/// anchor at `EDGE_MARGIN` (computed from display/work-area logical size when known).
+pub fn origin_from_prefs(p: UiPrefs, screen_w: i32, screen_h: i32, win_w: i32, win_h: i32) -> (i32, i32) {
+    match (p.x, p.y) {
+        (.Some(x), .Some(y)) => clamp_origin(x, y, screen_w, screen_h, win_w, win_h)
+        _ => {
+            let x: i32 = if screen_w > 0i32 && win_w > 0i32 { screen_w - win_w - EDGE_MARGIN } else { EDGE_MARGIN }
+            let y: i32 = if screen_h > 0i32 && win_h > 0i32 { screen_h - win_h - EDGE_MARGIN } else { EDGE_MARGIN }
+            (x, y)
+        }
+    }
+}

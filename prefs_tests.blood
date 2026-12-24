@@ -1,0 +1,81 @@
+namespace opencode_go_widget_blood
+
+test "clamp_opacity bounds values and opacity percent round-trips" {
+    assert clamp_opacity(0.9) == 0.9
+    assert clamp_opacity(0.05) == OPACITY_MIN
+    assert clamp_opacity(2.0) == OPACITY_MAX
+    assert clamp_opacity(std.f32.NAN) == OPACITY_DEFAULT
+    assert opacity_from_pct(75u64) == 0.75
+    assert opacity_from_pct(10u64) == OPACITY_MIN
+    let p: UiPrefs = UiPrefs { opacity: 0.8, compact: true, x: .Some(10), y: .Some(20) }
+    assert opacity_pct(p) == 80u64
+    assert opacity_pct(UiPrefs { opacity: 2.0 }) == 100u64
+}
+
+test "prefs encode and decode round-trip including null position" {
+    let p: UiPrefs = UiPrefs { opacity: 0.85, compact: true, x: .Some(120), y: .Some(44) }
+    let text: str = encode_prefs(p)
+    let back: Option<UiPrefs> = decode_prefs(text)
+    match back {
+        .Some(q) => {
+            assert q.opacity == 0.85 && q.compact
+            assert q.x == .Some(120) && q.y == .Some(44)
+        }
+        .None => assert false
+    }
+    let default_text: str = encode_prefs(UiPrefs {})
+    let default_back: Option<UiPrefs> = decode_prefs(default_text)
+    match default_back {
+        .Some(q) => {
+            assert q.opacity == OPACITY_DEFAULT && !q.compact
+            assert q.x is .None && q.y is .None
+        }
+        .None => assert false
+    }
+}
+
+test "prefs decode rejects invalid schema and types and clamps opacity" {
+    assert decode_prefs("not json") is .None
+    assert decode_prefs("[]") is .None
+    assert decode_prefs("{\"schema_version\":2,\"opacity\":0.9,\"compact\":false}") is .None
+    assert decode_prefs("{\"schema_version\":1,\"opacity\":\"x\",\"compact\":false}") is .None
+    assert decode_prefs("{\"schema_version\":1,\"opacity\":0.9,\"compact\":\"yes\"}") is .None
+    assert decode_prefs("{\"schema_version\":1,\"opacity\":0.9,\"compact\":false,\"x\":1.5}") is .None
+    let loose: Option<UiPrefs> = decode_prefs("{\"schema_version\":1,\"opacity\":2.0,\"compact\":false}")
+    match loose {
+        .Some(p) => assert p.opacity == OPACITY_MAX && p.x is .None && p.y is .None
+        .None => assert false
+    }
+}
+
+test "prefs file round-trips in MemFs and invalid content falls back to defaults" {
+    provide { std.sys.MemFs } {
+        let dir: str = "/tmp/prefsdir"
+        let path: str = ui_prefs_path(dir)
+        assert path == "/tmp/prefsdir/ui_prefs.json"
+        let loaded_missing: UiPrefs = load_prefs(path)
+        assert loaded_missing.opacity == OPACITY_DEFAULT && !loaded_missing.compact && loaded_missing.x is .None
+        let p: UiPrefs = UiPrefs { opacity: 0.7, compact: true, x: .Some(300), y: .Some(180) }
+        assert save_prefs("/tmp", dir, path, p)
+        let loaded: UiPrefs = load_prefs(path)
+        assert loaded.opacity == 0.7 && loaded.compact && loaded.x == .Some(300) && loaded.y == .Some(180)
+        let _ = try { std.sys.write_text(path, "broken")?; true } catch { _ => false }
+        let fallback: UiPrefs = load_prefs(path)
+        assert fallback.opacity == OPACITY_DEFAULT && !fallback.compact && fallback.x is .None
+    }
+}
+
+test "origin helpers clamp to the display and default to the bottom-right margin" {
+    let p: UiPrefs = UiPrefs { compact: false, x: .Some(0), y: .Some(9999) }
+    let (x, y) = clamp_origin(0, 9999, 1920, 1080, 360, 512)
+    assert x == MOVE_MARGIN && y == 1080 - 512 - MOVE_MARGIN
+    let (nx, ny) = clamp_origin(-50, -50, 1920, 1080, 360, 512)
+    assert nx == MOVE_MARGIN && ny == MOVE_MARGIN
+    let (dx, dy) = origin_from_prefs(UiPrefs { compact: false }, 1920, 1080, 360, 512)
+    assert dx == 1920 - 360 - EDGE_MARGIN && dy == 1080 - 512 - EDGE_MARGIN
+    let (cx, cy) = origin_from_prefs(UiPrefs { compact: true }, 1920, 1080, 328, 232)
+    assert cx == 1920 - 328 - EDGE_MARGIN && cy == 1080 - 232 - EDGE_MARGIN
+    let saved: UiPrefs = UiPrefs { x: .Some(100), y: .Some(80) }
+    let (sx, sy) = origin_from_prefs(saved, 1920, 1080, 360, 512)
+    assert sx == 100 && sy == 80
+}

@@ -1,0 +1,12 @@
+.blood/
+/opencode-go-widget-blood
+*.o
+
+# Local docs indexer cache (regenerable)
+.docs_cache/
+
+# Runtime state and credentials never belong in Git
+state.json
+ui_prefs.json
+api_key
+*.local

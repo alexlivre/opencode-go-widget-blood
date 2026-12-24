@@ -1,0 +1,77 @@
+namespace opencode_go_widget_blood
+
+test "format_utc and format_short compute UTC civil time correctly" {
+    assert format_utc(0u64) == "1970-01-01 00:00 UTC"
+    assert format_short(0u64) == "01-01 00:00 UTC"
+    assert format_utc(1766540000u64) == "2025-12-24 01:33 UTC"
+    assert format_short(1766540000u64) == "12-24 01:33 UTC"
+    assert format_utc(951782400u64) == "2000-02-29 00:00 UTC"
+    assert format_utc(1799999999u64) == "2027-01-15 07:59 UTC"
+}
+
+test "format_resets accepts the documented ISO prefix and otherwise shows the literal" {
+    assert format_resets("2026-11-21T15:00:00.000Z") == "2026-11-21 15:00 UTC"
+    assert format_resets("2026-11-23T00:00:00Z") == "2026-11-23 00:00 UTC"
+    assert format_resets("amanha") == "amanha"
+    assert format_resets("2026-11-21 15:00") == "2026-11-21 15:00"
+    assert format_resets("") == ""
+}
+
+test "format_amount prints whole amounts without decimals and keeps cents" {
+    assert format_amount(60.0) == "$60"
+    assert format_amount(100.0) == "$100"
+    assert format_amount(28.5) == "$28.5"
+    assert format_amount(28.05) == "$28.05"
+    assert format_amount(0.0) == "$0"
+    assert format_opt_amount(.None) == "sem valor"
+    assert format_opt_amount(.Some(105.0)) == "$105"
+}
+
+test "event_text renders every event kind exactly as specified" {
+    let added: CatalogEvent = CatalogEvent {
+        seq: 1u64, detected_at: 1766540000u64, kind: .Added
+        model_id: "muse-ember-1.1", model_name: "Muse Ember 1.1", changes: []
+    }
+    assert event_text(added) == "Novo modelo: Muse Ember 1.1 (muse-ember-1.1)"
+    let removed: CatalogEvent = CatalogEvent {
+        seq: 2u64, detected_at: 1766540000u64, kind: .Removed
+        model_id: "old-id", model_name: "Old Model", changes: []
+    }
+    assert event_text(removed) == "Removido: Old Model (old-id)"
+    let credit: CatalogEvent = CatalogEvent {
+        seq: 3u64, detected_at: 1766540000u64, kind: .CreditChanged
+        model_id: "muse-ember-1.1", model_name: "Muse Ember 1.1"
+        changes: [
+            Change { plan: .Go, old: .Some(60.0), new: .Some(100.0) }
+            Change { plan: .GoPlus, old: .None, new: .Some(28.5) }
+        ]
+    }
+    assert event_text(credit) == "Crédito: Muse Ember 1.1 — Go: $60 → $100; Go Plus: sem valor → $28.5"
+    let price: CatalogEvent = CatalogEvent {
+        seq: 4u64, detected_at: 1766540000u64, kind: .PriceChanged
+        model_id: "m", model_name: "M", changes: []
+    }
+    assert event_text(price) == "Preço: M — valores por token mudaram"
+    assert event_line(added) == "12-24 01:33 UTC Novo modelo: Muse Ember 1.1 (muse-ember-1.1)"
+}
+
+test "unread_count counts events newer than ack_seq" {
+    let events: Vec<CatalogEvent> = [
+        CatalogEvent { seq: 1u64, detected_at: 1u64, kind: .Added, model_id: "a", model_name: "A", changes: [] }
+        CatalogEvent { seq: 2u64, detected_at: 2u64, kind: .Added, model_id: "b", model_name: "B", changes: [] }
+        CatalogEvent { seq: 3u64, detected_at: 3u64, kind: .Added, model_id: "c", model_name: "C", changes: [] }
+    ]
+    assert unread_count(0u64, events.clone()) == 3u64
+    assert unread_count(1u64, events.clone()) == 2u64
+    assert unread_count(3u64, events.clone()) == 0u64
+    assert unread_count(9u64, events) == 0u64
+}
+
+test "status_is_limit only flags rate-limited" {
+    let limited: Meter = Meter { status: "rate-limited", percent: 100u8, resets_at: "x" }
+    let ok: Meter = Meter { status: "ok", percent: 10u8, resets_at: "x" }
+    let odd: Meter = Meter { status: "algo", percent: 10u8, resets_at: "x" }
+    assert status_is_limit(limited)
+    assert !status_is_limit(ok)
+    assert !status_is_limit(odd)
+}

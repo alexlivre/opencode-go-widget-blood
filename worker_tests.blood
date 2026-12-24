@@ -1,0 +1,320 @@
+namespace opencode_go_widget_blood
+
+const USAGE_OK_W: str = "{\"usage\":{\"rolling\":{\"status\":\"ok\",\"percent\":30,\"resetsAt\":\"2026-11-21T15:00:00.000Z\"},\"weekly\":{\"status\":\"rate-limited\",\"percent\":100,\"resetsAt\":\"2026-11-23T00:00:00.000Z\"},\"monthly\":{\"status\":\"ok\",\"percent\":50,\"resetsAt\":\"2026-12-01T00:00:00.000Z\"}}}"
+
+test "do_get sends auth only for usage and uses the documented headers and limits" {
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get("/inference/go/v1/usage", 200, USAGE_OK_W)
+        http.ClientStubCtrl.on_get("/inference/go/v1/models", 200, "{\"data\":[]}")
+        let usage_outcome = do_get(USAGE_URL, USAGE_ENDPOINT, .Some("sk-test-token"), USAGE_MAX_RESPONSE_BYTES)
+        let models_outcome = do_get(MODELS_URL, MODELS_ENDPOINT, .None, MODELS_MAX_RESPONSE_BYTES)
+        match usage_outcome {
+            .Ok { status, .. } => assert status == 200u16
+            .Failed { .. } => assert false
+        }
+        match models_outcome {
+            .Ok { status, .. } => assert status == 200u16
+            .Failed { .. } => assert false
+        }
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 2u64
+        assert reqs[0].method is .Get && reqs[0].url == USAGE_URL
+        assert reqs[0].headers.get("Authorization") == .Some("Bearer sk-test-token")
+        assert reqs[0].headers.get("Accept") == .Some("application/json")
+        assert reqs[0].headers.get("User-Agent") == .Some(USER_AGENT)
+        assert reqs[0].timeout.total_ms == REQUEST_TOTAL_MS && reqs[0].timeout.connect_ms == REQUEST_CONNECT_MS
+        assert reqs[0].max_response_bytes == USAGE_MAX_RESPONSE_BYTES
+        assert reqs[1].url == MODELS_URL
+        assert reqs[1].headers.get("Authorization") is .None
+        assert reqs[1].headers.get("Accept") == .Some("application/json")
+        assert reqs[1].headers.get("User-Agent") == .Some(USER_AGENT)
+        assert reqs[1].max_response_bytes == MODELS_MAX_RESPONSE_BYTES
+    }
+}
+
+test "status_error maps HTTP failures to the exact documented messages" {
+    let e401 = status_error(401u16, "{}")
+    assert e401.kind is .Unauthorized && e401.message == "Chave ausente ou inválida (401)" && e401.http_status == .Some(401u16)
+    let e403 = status_error(403u16, "{\"error\":{\"message\":\"not on Go\"}}")
+    assert e403.kind is .Forbidden && e403.message == "Go indisponível (403): not on Go" && e403.http_status == .Some(403u16)
+    let e403b = status_error(403u16, "not json")
+    assert e403b.kind is .Forbidden && e403b.message == "Go indisponível (403)"
+    let e429 = status_error(429u16, "")
+    assert e429.kind is .RateLimited && e429.message == "Limite de consultas (429)"
+    let e500 = status_error(500u16, "")
+    assert e500.kind is .Http && e500.message == "HTTP 500" && e500.http_status == .Some(500u16)
+}
+
+test "error message extraction truncates at 120 characters and retry parsing is defensive" {
+    let base: str = "{\"error\":{\"message\":\""
+    let long: str = "0123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789"
+    let body: str = "${base}${long}\"}}"
+    let msg: str = error_message_from_body(body) ?? ""
+    assert msg.len == 120u64
+    assert error_message_from_body("{}") is .None
+    assert error_message_from_body("{\"error\":{\"message\":\"\"}}") is .None
+    assert parse_retry_after(.Some("120")) == .Some(120u64)
+    assert parse_retry_after(.Some(" 30 ")) == .Some(30u64)
+    assert parse_retry_after(.Some("soon")) is .None
+    assert parse_retry_after(.Some("-5")) is .None
+    assert parse_retry_after(.Some("")) is .None
+    assert parse_retry_after(.None) is .None
+}
+
+test "retry_delay_ns uses the larger of interval and Retry-After" {
+    assert retry_delay_ns(USAGE_INTERVAL_NS, .None) == USAGE_INTERVAL_NS
+    assert retry_delay_ns(USAGE_INTERVAL_NS, .Some(10u64)) == USAGE_INTERVAL_NS
+    assert retry_delay_ns(USAGE_INTERVAL_NS, .Some(120u64)) == 120_000_000_000u64
+    assert retry_delay_ns(MODELS_INTERVAL_NS, .Some(120u64)) == MODELS_INTERVAL_NS
+    assert retry_delay_ns(USAGE_INTERVAL_NS, .Some(999_999_999u64)) == USAGE_INTERVAL_NS
+}
+
+test "request_error_to_ui distinguishes timeout from network" {
+    assert request_error_to_ui(http.RequestError.Timeout { phase: http.TimeoutPhase.Total }).message == "Tempo esgotado"
+    assert request_error_to_ui(http.RequestError.Timeout { phase: http.TimeoutPhase.Total }).kind is .Timeout
+    assert request_error_to_ui(http.RequestError.Dns { host: "x", detail: "y" }).message == "Falha de rede"
+    assert request_error_to_ui(http.RequestError.Tls { kind: http.TlsErrorKind.BadCert, detail: "y" }).kind is .Network
+}
+
+test "fetch_usage_once stores a good snapshot then can fail without losing it" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed } {
+        http.ClientStubCtrl.on_get("/inference/go/v1/usage", 200, USAGE_OK_W)
+        let visao: std.sync.Shared<std.sync.Mutex<Visao>> = std.sync.Shared.new_mutex<Visao>(Visao {})
+        let deadline: u64 = fetch_usage_once(visao, "sk-test")
+        assert deadline == USAGE_INTERVAL_NS
+        std.sync.Shared.with_mutex<Visao, ()>(visao, { mut v: Visao =>
+            match v.quota.last_good {
+                .Some(q) => {
+                    assert q.rolling.percent == 30u8 && q.weekly.status == "rate-limited" && q.monthly.percent == 50u8
+                }
+                .None => assert false
+            }
+            assert v.quota.error is .None && v.quota.last_success_at == .Some(0u64) && v.quota.last_attempt_at == .Some(0u64)
+        })
+        std.sync.Shared.release_mutex(visao)
+    }
+}
+
+test "fetch_usage_once maps 401 to Unauthorized and keeps the previous value" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed } {
+        http.ClientStubCtrl.on_get("/inference/go/v1/usage", 401, "{\"error\":{\"message\":\"bad key\"}}")
+        let visao: std.sync.Shared<std.sync.Mutex<Visao>> = std.sync.Shared.new_mutex<Visao>(Visao {
+            quota: QuotaView {
+                last_good: .Some(QuotaSnapshot {
+                    rolling: Meter { status: "ok", percent: 11u8, resets_at: "x" }
+                    weekly: Meter { status: "ok", percent: 22u8, resets_at: "x" }
+                    monthly: Meter { status: "ok", percent: 33u8, resets_at: "x" }
+                })
+            }
+        })
+        let deadline: u64 = fetch_usage_once(visao, "sk-test")
+        assert deadline == USAGE_INTERVAL_NS
+        std.sync.Shared.with_mutex<Visao, ()>(visao, { mut v: Visao =>
+            assert v.quota.error is .Some(_)
+            match v.quota.error {
+                .Some(err) => {
+                    assert err.kind is .Unauthorized && err.message == "Chave ausente ou inválida (401)" && err.http_status == .Some(401u16)
+                }
+                .None => assert false
+            }
+            match v.quota.last_good {
+                .Some(q) => assert q.rolling.percent == 11u8
+                .None => assert false
+            }
+        })
+        std.sync.Shared.release_mutex(visao)
+    }
+}
+
+test "fetch_models_once writes a baseline to state.json and publishes events" {
+    provide { http.Client.Stub(.empty()), std.sys.MemFs, std.sys.Clock.Fixed } {
+        http.ClientStubCtrl.on_get("/inference/go/v1/models", 200, "{\"data\":[{\"id\":\"muse-ember-1.1\",\"name\":\"Muse Ember 1.1\",\"go\":{\"monthly_usage\":{\"go\":60}},\"cost\":null}]}")
+        let visao: std.sync.Shared<std.sync.Mutex<Visao>> = std.sync.Shared.new_mutex<Visao>(Visao {})
+        let (state, deadline) = fetch_models_once(visao, fresh_state(), "/tmp", "/tmp/state-dir", "/tmp/state-dir/state.json")
+        assert deadline == MODELS_INTERVAL_NS
+        assert state.events.len() == 0u64 && state.next_seq == 1u64
+        assert state.catalog is .Some(_)
+        let persisted: str = try { std.sys.Fs.read_text("/tmp/state-dir/state.json")? } catch { _ => "" }
+        assert persisted.len > 0u64
+        let decoded = decode_state(persisted) ?? fresh_state()
+        assert decoded.next_seq == 1u64 && decoded.catalog is .Some(_)
+        std.sync.Shared.with_mutex<Visao, ()>(visao, { mut v: Visao =>
+            assert v.catalog.last_success_at == .Some(0u64) && v.catalog.error is .None && v.catalog.persist_error is .None
+            assert v.catalog.snapshot_present && v.catalog.events.len() == 0u64
+        })
+        std.sync.Shared.release_mutex(visao)
+    }
+}
+
+test "mark_all_seen zeroes unread, keeps history and flags ack for persistence" {
+    let evs: Vec<CatalogEvent> = [
+        CatalogEvent { seq: 1u64, detected_at: 1u64, kind: .Added, model_id: "a", model_name: "A", changes: [] }
+        CatalogEvent { seq: 2u64, detected_at: 2u64, kind: .Added, model_id: "b", model_name: "B", changes: [] }
+    ]
+    let visao: std.sync.Shared<std.sync.Mutex<Visao>> = std.sync.Shared.new_mutex<Visao>(Visao {
+        catalog: CatalogView { next_seq: 3u64, ack_seq: 0u64, events: evs }
+    })
+    mark_all_seen(visao)
+    std.sync.Shared.with_mutex<Visao, ()>(visao, { mut x: Visao =>
+        assert x.catalog.ack_seq == 2u64
+        assert x.ack_dirty
+        assert x.catalog.events.len() == 2u64
+        assert unread_count(x.catalog.ack_seq, x.catalog.events.clone()) == 0u64
+    })
+    let persisted: PersistedState = PersistedState {
+        schema_version: 1u32, next_seq: 3u64, ack_seq: 2u64, catalog: .None
+        events: [CatalogEvent { seq: 2u64, detected_at: 2u64, kind: .Added, model_id: "b", model_name: "B", changes: [] }]
+    }
+    let back = decode_state(encode_state(persisted.clone())) ?? fresh_state()
+    assert back.ack_seq == 2u64 && back.next_seq == 3u64 && unread_count(back.ack_seq, back.events) == 0u64
+    std.sync.Shared.release_mutex(visao)
+
+    let empty: std.sync.Shared<std.sync.Mutex<Visao>> = std.sync.Shared.new_mutex<Visao>(Visao {})
+    mark_all_seen(empty)
+    std.sync.Shared.with_mutex<Visao, ()>(empty, { mut x: Visao =>
+        assert x.catalog.ack_seq == 0u64 && !x.ack_dirty
+    })
+    std.sync.Shared.release_mutex(empty)
+}
+
+test "persist failure keeps in-memory state, reports Falha ao salvar estado and never duplicates events" {
+    provide { http.Client.Stub(.empty()), std.sys.MemFs, std.sys.Clock.Fixed } {
+        try { std.sys.Fs.make_dir_all("/tmp")? } catch { _ => () }
+        try { std.sys.write_text("/tmp/blocker", "x")? } catch { _ => () }
+        http.ClientStubCtrl.on_get("/inference/go/v1/models", 200, "{\"data\":[{\"id\":\"m\",\"name\":\"M\",\"go\":{\"monthly_usage\":{\"go\":2}},\"cost\":null}]}")
+        let visao: std.sync.Shared<std.sync.Mutex<Visao>> = std.sync.Shared.new_mutex<Visao>(Visao {})
+        let old: PersistedState = PersistedState {
+            schema_version: 1u32, next_seq: 1u64, ack_seq: 0u64
+            catalog: .Some(CatalogSnapshot { fetched_at: 5u64, models: [ModelRecord { id: "m", name: "M", monthly_usage: PlanValues { go: .Some(1.0) }, cost: .None }] })
+            events: []
+        }
+        let (state1, _) = fetch_models_once(visao, old, "/tmp", "/tmp/blocker", "/tmp/blocker/state.json")
+        assert state1.events.len() == 1u64 && state1.next_seq == 2u64
+        assert state1.catalog is .Some(_)
+        std.sync.Shared.with_mutex<Visao, ()>(visao, { mut v: Visao =>
+            assert v.catalog.error is .None
+            assert v.catalog.events.len() == 1u64
+            match v.catalog.persist_error {
+                .Some(err) => assert err.kind is .State && err.message == "Falha ao salvar estado"
+                .None => assert false
+            }
+        })
+        let (state2, _) = fetch_models_once(visao, move state1, "/tmp", "/tmp/blocker", "/tmp/blocker/state.json")
+        assert state2.events.len() == 1u64 && state2.next_seq == 2u64
+        std.sync.Shared.with_mutex<Visao, ()>(visao, { mut v: Visao =>
+            assert v.catalog.events.len() == 1u64
+        })
+        std.sync.Shared.release_mutex(visao)
+    }
+}
+
+test "empty catalog with a previous non-empty snapshot is InvalidResponse and does not remove models" {
+    provide { http.Client.Stub(.empty()), std.sys.MemFs, std.sys.Clock.Fixed } {
+        http.ClientStubCtrl.on_get("/inference/go/v1/models", 200, "{\"data\":[]}")
+        let visao: std.sync.Shared<std.sync.Mutex<Visao>> = std.sync.Shared.new_mutex<Visao>(Visao {})
+        let old: PersistedState = PersistedState {
+            schema_version: 1u32, next_seq: 1u64, ack_seq: 0u64
+            catalog: .Some(CatalogSnapshot { fetched_at: 5u64, models: [ModelRecord { id: "m", name: "M", monthly_usage: PlanValues { go: .Some(1.0) }, cost: .None }] })
+            events: []
+        }
+        let (state1, _) = fetch_models_once(visao, old, "/tmp", "/tmp/empty-dir", "/tmp/empty-dir/state.json")
+        assert state1.events.len() == 0u64 && state1.next_seq == 1u64
+        match state1.catalog {
+            .Some(c) => assert c.models.len() == 1u64 && c.models[0].id == "m"
+            .None => assert false
+        }
+        std.sync.Shared.with_mutex<Visao, ()>(visao, { mut v: Visao =>
+            match v.catalog.error {
+                .Some(err) => assert err.kind is .InvalidResponse && err.message == "Resposta inválida (/models)"
+                .None => assert false
+            }
+            assert v.catalog.persist_error is .None
+        })
+        std.sync.Shared.release_mutex(visao)
+    }
+}
+
+test "worker persists a pending ack within a second and clears the dirty flag" {
+    provide {
+        http.Client.Stub(.empty()),
+        std.sys.MemFs,
+        std.sys.Clock.Live,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        http.ClientStubCtrl.on_get("/inference/go/v1/models", 200, "{\"data\":[]}")
+        let evs: Vec<CatalogEvent> = [
+            CatalogEvent { seq: 2u64, detected_at: 2u64, kind: .Added, model_id: "b", model_name: "B", changes: [] }
+        ]
+        let visao: std.sync.Shared<std.sync.Mutex<Visao>> = std.sync.Shared.new_mutex<Visao>(Visao {
+            catalog: CatalogView { next_seq: 3u64, ack_seq: 2u64, events: evs.clone() }
+            ack_dirty: true
+        })
+        let initial: PersistedState = PersistedState {
+            schema_version: 1u32, next_seq: 3u64, ack_seq: 2u64, catalog: .None, events: evs
+        }
+        scope {
+            let task: std.tasks.Task<(), std.tasks.NoError> = fork {
+                worker(visao.share(), .None, "/tmp", "/tmp/ackdir", "/tmp/ackdir/state.json", "/tmp/ackdir/ui_prefs.json", initial.clone())
+            }
+            let tries: u64 = 0u64
+            while tries < 40u64 {
+                std.sys.Clock.sleep(std.time.millis(50))
+                let dirty: bool = std.sync.Shared.with_mutex<Visao, bool>(visao, { mut v: Visao => v.ack_dirty })
+                if !dirty { break }
+                tries += 1u64
+            }
+            std.sync.Shared.with_mutex<Visao, ()>(visao, { mut v: Visao => v.quit = true })
+            std.tasks.Task.join_ok(move task)
+        }
+        let persisted: str = try { std.sys.Fs.read_text("/tmp/ackdir/state.json")? } catch { _ => "" }
+        assert persisted.len > 0u64
+        let back = decode_state(persisted) ?? fresh_state()
+        assert back.ack_seq == 2u64 && back.next_seq == 3u64 && back.events.len() == 1u64
+        std.sync.Shared.with_mutex<Visao, ()>(visao, { mut v: Visao =>
+            assert !v.ack_dirty && v.catalog.ack_seq == 2u64
+        })
+        std.sync.Shared.release_mutex(visao)
+    }
+}
+
+test "worker persists pending UI preferences and clears the dirty flag" {
+    provide {
+        http.Client.Stub(.empty()),
+        std.sys.MemFs,
+        std.sys.Clock.Live,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        http.ClientStubCtrl.on_get("/inference/go/v1/models", 200, "{\"data\":[]}")
+        let visao: std.sync.Shared<std.sync.Mutex<Visao>> = std.sync.Shared.new_mutex<Visao>(Visao {
+            prefs: UiPrefs { opacity: 0.65, compact: true, x: .Some(120), y: .Some(80) }
+            prefs_dirty: true
+            prefs_rev: 7u64
+        })
+        let initial: PersistedState = fresh_state()
+        scope {
+            let task: std.tasks.Task<(), std.tasks.NoError> = fork {
+                worker(visao.share(), .None, "/tmp", "/tmp/prefsdir", "/tmp/prefsdir/state.json", "/tmp/prefsdir/ui_prefs.json", initial.clone())
+            }
+            let tries: u64 = 0u64
+            while tries < 40u64 {
+                std.sys.Clock.sleep(std.time.millis(50))
+                let dirty: bool = std.sync.Shared.with_mutex<Visao, bool>(visao, { mut v: Visao => v.prefs_dirty })
+                if !dirty { break }
+                tries += 1u64
+            }
+            std.sync.Shared.with_mutex<Visao, ()>(visao, { mut v: Visao => v.quit = true })
+            std.tasks.Task.join_ok(move task)
+        }
+        let persisted: str = try { std.sys.Fs.read_text("/tmp/prefsdir/ui_prefs.json")? } catch { _ => "" }
+        let back: Option<UiPrefs> = decode_prefs(persisted)
+        match back {
+            .Some(p) => {
+                assert p.opacity == 0.65 && p.compact
+                assert p.x == .Some(120) && p.y == .Some(80)
+            }
+            .None => assert false
+        }
+        std.sync.Shared.with_mutex<Visao, ()>(visao, { mut v: Visao => assert !v.prefs_dirty })
+        std.sync.Shared.release_mutex(visao)
+    }
+}

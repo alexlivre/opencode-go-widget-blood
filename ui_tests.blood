@@ -1,0 +1,244 @@
+namespace opencode_go_widget_blood
+
+priv fn draw_ui_for_test(v: Visao, mut view: ui.View<Msg>) {
+    draw_widget(v, mut view)
+}
+
+priv fn meter(status: str, percent: u8) -> Meter {
+    Meter { status: status.clone(), percent, resets_at: "2026-11-21T15:00:00.000Z" }
+}
+
+priv fn quota_ok() -> QuotaSnapshot {
+    QuotaSnapshot { rolling: meter("ok", 30u8), weekly: meter("rate-limited", 100u8), monthly: meter("ok", 50u8), fetched_at: 1766540000u64 }
+}
+
+priv fn has<Msg>(w: ui.Scene<Msg>, id: ui.Id) -> bool {
+    w.slab.shown.find(id) is .Some(_)
+}
+
+test "widget renders the key-missing state" {
+    let w = ui.Scene.open<Msg>(256u64, FULL_WIDTH, FULL_HEIGHT)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let visao: Visao = Visao { quota: QuotaView { key_missing: true } }
+    let kind = w.step_with(visao, mut sh, ui.OutlineText {}, draw_ui_for_test)
+    assert !(kind is ui.engine.FrameKind.Idle)
+    assert has(w, ui.key("root").child("header").child("header-actions").child("move-handle"))
+    assert has(w, ui.key("root").child("header").child("header-actions").child("key-settings"))
+    assert has(w, ui.key("root").child("header").child("header-actions").child("compact-toggle"))
+    assert has(w, ui.key("root").child("header").child("header-actions").child("close"))
+    assert has(w, ui.key("root").child("quota").child("quota-key"))
+    assert !has(w, ui.key("root").child("quota").child("quota-loading"))
+    assert has(w, ui.key("root").child("catalog").child("catalog-head").child("catalog-verified"))
+    assert has(w, ui.key("root").child("catalog").child("no-events"))
+    assert has(w, ui.key("root").child("opacity-row").child("opacity-slider"))
+    assert has(w, ui.key("root").child("opacity-row").child("opacity-pct"))
+}
+
+test "widget renders loading, quota values, error, stale mark, unread badge and events" {
+    let w = ui.Scene.open<Msg>(256u64, FULL_WIDTH, FULL_HEIGHT)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let loading: Visao = Visao {}
+    let _ = w.step_with(loading, mut sh, ui.OutlineText {}, draw_ui_for_test)
+    assert has(w, ui.key("root").child("quota").child("quota-loading"))
+    assert !has(w, ui.key("root").child("quota").child("quota-error"))
+
+    let events: Vec<CatalogEvent> = [
+        CatalogEvent { seq: 1u64, detected_at: 1766540000u64, kind: .Added, model_id: "muse-ember-1.1", model_name: "Muse Ember 1.1", changes: [] }
+        CatalogEvent { seq: 2u64, detected_at: 1766540100u64, kind: .CreditChanged, model_id: "muse-ember-1.1", model_name: "Muse Ember 1.1", changes: [Change { plan: .Go, old: .Some(60.0), new: .Some(100.0) }] }
+    ]
+    let visao: Visao = Visao {
+        quota: QuotaView {
+            last_good: .Some(quota_ok())
+            error: .Some(UiError { kind: .RateLimited, message: MSG_RATE_LIMITED, http_status: .Some(429u16) })
+            last_success_at: .Some(1766540000u64)
+            last_attempt_at: .Some(1766540100u64)
+            key_missing: false
+        }
+        catalog: CatalogView {
+            last_success_at: .Some(1766540000u64)
+            error: .Some(UiError { kind: .InvalidResponse, message: MSG_INVALID_MODELS })
+            persist_error: .Some(UiError { kind: .State, message: MSG_STATE_SAVE })
+            snapshot_present: true
+            next_seq: 3u64
+            ack_seq: 0u64
+            events
+        }
+    }
+    let w2 = ui.Scene.open<Msg>(256u64, FULL_WIDTH, FULL_HEIGHT)
+    w2.prefer(.Instant)
+    let sh2 = ui.FakeShell {}
+    let _ = w2.step_with(visao, mut sh2, ui.OutlineText {}, draw_ui_for_test)
+    assert !has(w2, ui.key("root").child("quota").child("quota-loading"))
+    assert has(w2, ui.key("root").child("quota").child("quota-error")) && has(w2, ui.key("root").child("quota").child("quota-stale")) && has(w2, ui.key("root").child("quota").child("quota-updated"))
+    assert has(w2, ui.key("root").child("quota").child("m-0").child("mh-0").child("label-0")) && has(w2, ui.key("root").child("quota").child("m-1").child("mh-1").child("label-1")) && has(w2, ui.key("root").child("quota").child("m-2").child("mh-2").child("label-2"))
+    assert has(w2, ui.key("root").child("quota").child("m-0").child("mh-0").child("pct-0")) && has(w2, ui.key("root").child("quota").child("m-1").child("mh-1").child("limit-1"))
+    assert has(w2, ui.key("root").child("catalog").child("catalog-error")) && has(w2, ui.key("root").child("catalog").child("catalog-persist"))
+    assert has(w2, ui.key("root").child("catalog").child("actions").child("unread"))
+    assert has(w2, ui.key("root").child("catalog").child("events").child("ev-0")) && has(w2, ui.key("root").child("catalog").child("events").child("ev-1"))
+    assert !has(w2, ui.key("root").child("catalog").child("no-events"))
+}
+
+test "widget renders 50 events inside the scroll list and an all-read state" {
+    let w = ui.Scene.open<Msg>(256u64, FULL_WIDTH, FULL_HEIGHT)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let events: Vec<CatalogEvent> = Vec.new<CatalogEvent>()
+    let i: u64 = 1u64
+    while i <= 50u64 {
+        events.push(CatalogEvent { seq: i, detected_at: 1766540000u64 + i, kind: .Added, model_id: "m-${i}", model_name: "Model ${i}", changes: [] })
+        i += 1u64
+    }
+    let visao: Visao = Visao {
+        catalog: CatalogView {
+            last_success_at: .Some(1766540000u64)
+            snapshot_present: true
+            next_seq: 51u64
+            ack_seq: 50u64
+            events
+        }
+    }
+    let _ = w.step_with(visao, mut sh, ui.OutlineText {}, draw_ui_for_test)
+    assert has(w, ui.key("root").child("catalog").child("events").child("ev-0")) && has(w, ui.key("root").child("catalog").child("events").child("ev-49"))
+    assert !has(w, ui.key("root").child("catalog").child("actions").child("unread"))
+    assert !has(w, ui.key("root").child("catalog").child("no-events"))
+}
+
+priv fn draw_setup_for_test(st: SetupState, mut view: ui.View<SetupMsg>) {
+    draw_setup(st, mut view)
+}
+
+test "widget exposes Chave and the setup dialog renders its states" {
+    let w = ui.Scene.open<Msg>(256u64, FULL_WIDTH, FULL_HEIGHT)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(Visao { quota: QuotaView { key_missing: true } }, mut sh, ui.OutlineText {}, draw_ui_for_test)
+    assert has(w, ui.key("root").child("header").child("header-actions").child("key-settings"))
+
+    let ws = ui.Scene.open<SetupMsg>(64u64, 460.0, 310.0)
+    ws.prefer(.Instant)
+    let shs = ui.FakeShell {}
+    let st: SetupState = SetupState { draft: "sk-secret", has_saved: true, env_present: true, error: true }
+    let kind = ws.step_with(st, mut shs, ui.OutlineText {}, draw_setup_for_test)
+    assert !(kind is ui.engine.FrameKind.Idle)
+    assert has(ws, ui.key("setup-root").child("setup-key"))
+    assert has(ws, ui.key("setup-root").child("setup-error"))
+    assert has(ws, ui.key("setup-root").child("setup-actions").child("setup-clear"))
+    assert has(ws, ui.key("setup-root").child("setup-actions").child("setup-cancel"))
+    assert has(ws, ui.key("setup-root").child("setup-actions").child("setup-save"))
+
+    let ws2 = ui.Scene.open<SetupMsg>(64u64, 460.0, 310.0)
+    ws2.prefer(.Instant)
+    let shs2 = ui.FakeShell {}
+    let _ = ws2.step_with(SetupState {}, mut shs2, ui.OutlineText {}, draw_setup_for_test)
+    assert has(ws2, ui.key("setup-root").child("setup-source"))
+    assert has(ws2, ui.key("setup-root").child("setup-actions").child("setup-save"))
+    assert !has(ws2, ui.key("setup-root").child("setup-error"))
+    assert !has(ws2, ui.key("setup-root").child("setup-actions").child("setup-clear"))
+}
+
+
+test "compact widget renders the sketch layout with three quota cards and controls" {
+    let w = ui.Scene.open<Msg>(256u64, COMPACT_WIDTH, COMPACT_HEIGHT)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let visao: Visao = Visao {
+        prefs: UiPrefs { compact: true, opacity: 0.8 }
+        quota: QuotaView { last_good: .Some(quota_ok()), last_success_at: .Some(1766540000u64) }
+        catalog: CatalogView {
+            last_success_at: .Some(1766540000u64)
+            snapshot_present: true
+            next_seq: 2u64
+            ack_seq: 1u64
+            events: []
+        }
+    }
+    let kind = w.step_with(visao, mut sh, ui.OutlineText {}, draw_ui_for_test)
+    assert !(kind is ui.engine.FrameKind.Idle)
+    assert has(w, ui.key("root").child("header").child("header-actions").child("move-handle"))
+    assert has(w, ui.key("root").child("header").child("header-actions").child("key-settings"))
+    assert has(w, ui.key("root").child("header").child("header-actions").child("compact-toggle"))
+    assert has(w, ui.key("root").child("header").child("header-actions").child("close"))
+    assert has(w, ui.key("root").child("quota").child("m-0").child("mh-0").child("label-0"))
+    assert has(w, ui.key("root").child("quota").child("compact-row").child("m-1").child("mh-1").child("pct-1"))
+    assert has(w, ui.key("root").child("quota").child("compact-row").child("m-1").child("mh-1").child("pct-1"))
+    assert has(w, ui.key("root").child("quota").child("compact-row").child("m-2").child("mh-2").child("pct-2"))
+    assert !has(w, ui.key("root").child("quota").child("m-0").child("reset-0"))
+    assert has(w, ui.key("root").child("compact-catalog").child("compact-ok"))
+    assert has(w, ui.key("root").child("opacity-row").child("opacity-slider"))
+    assert !has(w, ui.key("root").child("catalog"))
+}
+
+test "compact widget shows key-missing, unread changes and errors" {
+    let w = ui.Scene.open<Msg>(256u64, COMPACT_WIDTH, COMPACT_HEIGHT)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(Visao { prefs: UiPrefs { compact: true }, quota: QuotaView { key_missing: true } }, mut sh, ui.OutlineText {}, draw_ui_for_test)
+    assert has(w, ui.key("root").child("quota").child("quota-state").child("quota-key"))
+
+    let events: Vec<CatalogEvent> = [
+        CatalogEvent { seq: 1u64, detected_at: 1766540000u64, kind: .Added, model_id: "m", model_name: "M", changes: [] }
+    ]
+    let w2 = ui.Scene.open<Msg>(256u64, COMPACT_WIDTH, COMPACT_HEIGHT)
+    w2.prefer(.Instant)
+    let sh2 = ui.FakeShell {}
+    let visao: Visao = Visao {
+        prefs: UiPrefs { compact: true }
+        catalog: CatalogView { last_success_at: .Some(1766540000u64), next_seq: 2u64, ack_seq: 0u64, events }
+    }
+    let _ = w2.step_with(visao, mut sh2, ui.OutlineText {}, draw_ui_for_test)
+    assert has(w2, ui.key("root").child("compact-catalog").child("unread"))
+    assert has(w2, ui.key("root").child("compact-catalog").child("seen"))
+}
+
+priv fn on_ui_drag_probe(mut v: Visao, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    match msg {
+        .DragStart => v.drag_active = true
+        .DragEnd(dx, dy) => {
+            v.drag_active = false
+            v.prefs.x = .Some(dx)
+            v.prefs.y = .Some(dy)
+            cmds.quit()
+        }
+        .DragCancel => v.drag_active = false
+        _ => ()
+    }
+    cmds
+}
+
+test "move-handle routes pointer drags to DragStart, DragMove, DragEnd and DragCancel" {
+    let w = ui.Scene.open<Msg>(256u64, FULL_WIDTH, FULL_HEIGHT)
+    w.prefer(.Instant)
+    let sh = ui.Window.headless(.Dark)
+    let text = ui.OutlineText {}
+    let visao: Visao = Visao { quota: QuotaView { key_missing: true } }
+    let _ = w.step_with(visao, mut sh, text, draw_ui_for_test)
+    let id = ui.key("root").child("header").child("header-actions").child("move-handle")
+    let ix = w.slab.shown.find(id) ?? 1000u64
+    assert ix != 1000u64 && w.slab.shown.presented[ix].w > 0.0
+    let r = w.slab.shown.presented[ix]
+    let x = r.x + r.w * 0.5
+    let y = r.y + r.h * 0.5
+    let app: Visao = Visao { quota: QuotaView { key_missing: true } }
+    w.input_serial_with(mut app, .Down { x, y }, 1u64, draw_ui_for_test, on_ui_drag_probe)
+    assert w.is_dragging() && w.drag_id() == id && app.drag_active
+    w.input_with(mut app, .Move { x: x - 40.0, y: y + 20.0 }, draw_ui_for_test, on_ui_drag_probe)
+    assert w.is_dragging()
+    let _ = w.input_serial_with(mut app, .Up { x: x - 40.0, y: y + 20.0 }, 1u64, draw_ui_for_test, on_ui_drag_probe)
+    assert !w.is_dragging() && !app.drag_active
+    assert app.prefs.x == .Some(-40) && app.prefs.y == .Some(20)
+
+    // A cancelled drag never reaches DragEnd.
+    let w2 = ui.Scene.open<Msg>(256u64, FULL_WIDTH, FULL_HEIGHT)
+    w2.prefer(.Instant)
+    let sh2 = ui.Window.headless(.Dark)
+    let visao2: Visao = Visao { quota: QuotaView { key_missing: true } }
+    let _ = w2.step_with(visao2, mut sh2, text, draw_ui_for_test)
+    let ix2 = w2.slab.shown.find(id) ?? 1000u64
+    let r2 = w2.slab.shown.presented[ix2]
+    let app2: Visao = Visao { quota: QuotaView { key_missing: true } }
+    w2.input_serial_with(mut app2, .Down { x: r2.x + 5.0, y: r2.y + 5.0 }, 1u64, draw_ui_for_test, on_ui_drag_probe)
+    w2.input_with(mut app2, .Cancel, draw_ui_for_test, on_ui_drag_probe)
+    assert !w2.is_dragging() && !app2.drag_active && app2.prefs.x is .None
+}

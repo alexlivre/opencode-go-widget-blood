@@ -1,0 +1,230 @@
+/// Shared view state, UI messages and constants for the OpenCode Go widget.
+namespace opencode_go_widget_blood
+
+pub const USAGE_URL: str = "https://opencode.ai/inference/go/v1/usage"
+pub const MODELS_URL: str = "https://opencode.ai/inference/go/v1/models"
+pub const USAGE_ENDPOINT: str = "/usage"
+pub const MODELS_ENDPOINT: str = "/models"
+pub const USER_AGENT: str = "opencode-go-widget-blood/0.1"
+
+pub const USAGE_INTERVAL_NS: u64 = 60_000_000_000u64
+pub const MODELS_INTERVAL_NS: u64 = 900_000_000_000u64
+pub const WORKER_SLEEP_MS: i64 = 200i64
+pub const TICK_INTERVAL_MS: i64 = 1000i64
+
+/// HUD window dimensions in logical points (full and compact layouts).
+pub const FULL_WIDTH: f32 = 360.0
+pub const FULL_HEIGHT: f32 = 512.0
+pub const COMPACT_WIDTH: f32 = 328.0
+pub const COMPACT_HEIGHT: f32 = 232.0
+
+pub fn window_width(compact: bool) -> f32 {
+    if compact { COMPACT_WIDTH } else { FULL_WIDTH }
+}
+
+pub fn window_height(compact: bool) -> f32 {
+    if compact { COMPACT_HEIGHT } else { FULL_HEIGHT }
+}
+
+pub fn window_size(compact: bool) -> (f32, f32) {
+    (window_width(compact), window_height(compact))
+}
+
+pub const REQUEST_CONNECT_MS: u64 = 5_000u64
+pub const REQUEST_HEADERS_MS: u64 = 10_000u64
+pub const REQUEST_TOTAL_MS: u64 = 20_000u64
+pub const REQUEST_IDLE_MS: u64 = 10_000u64
+pub const USAGE_MAX_RESPONSE_BYTES: u64 = 65_536u64
+pub const MODELS_MAX_RESPONSE_BYTES: u64 = 4_194_304u64
+
+pub const MSG_KEY_MISSING: str = "OPENCODE_API_KEY não definida"
+pub const MSG_UNAUTHORIZED: str = "Chave ausente ou inválida (401)"
+pub const MSG_FORBIDDEN_BASE: str = "Go indisponível (403)"
+pub const MSG_RATE_LIMITED: str = "Limite de consultas (429)"
+pub const MSG_TIMEOUT: str = "Tempo esgotado"
+pub const MSG_NETWORK: str = "Falha de rede"
+pub const MSG_TOO_LARGE: str = "Resposta muito grande"
+pub const MSG_INVALID_USAGE: str = "Resposta inválida (/usage)"
+pub const MSG_INVALID_MODELS: str = "Resposta inválida (/models)"
+pub const MSG_STATE_SAVE: str = "Falha ao salvar estado"
+pub const MSG_STATE_INVALID: str = "estado inválido, baseline nova"
+
+@derive(Copy, Eq, Show)
+pub enum UiErrorKind {
+    Network
+    Timeout
+    Unauthorized
+    Forbidden
+    RateLimited
+    InvalidResponse
+    Http
+    State
+}
+
+pub struct UiError {
+    pub kind: UiErrorKind
+    pub message: str
+    pub http_status: Option<u16> = .None
+}
+
+pub struct QuotaView {
+    pub last_good: Option<QuotaSnapshot> = .None
+    pub error: Option<UiError> = .None
+    pub last_success_at: Option<u64> = .None
+    pub last_attempt_at: Option<u64> = .None
+    pub key_missing: bool = false
+}
+
+pub struct CatalogView {
+    pub last_success_at: Option<u64> = .None
+    pub error: Option<UiError> = .None
+    pub persist_error: Option<UiError> = .None
+    pub snapshot_present: bool = false
+    pub next_seq: u64 = 1u64
+    pub ack_seq: u64 = 0u64
+    pub events: Vec<CatalogEvent> = []
+}
+
+pub struct Visao {
+    pub quota: QuotaView = QuotaView {}
+    pub catalog: CatalogView = CatalogView {}
+    pub ack_dirty: bool = false
+    pub quit: bool = false
+    pub reopen_settings: bool = false
+    /// UI preferences (opacity, compact mode, saved screen position) and persistence flags.
+    pub prefs: UiPrefs = UiPrefs {}
+    pub prefs_dirty: bool = false
+    pub prefs_rev: u64 = 0u64
+    pub resize_pending: bool = false
+    pub reopen_move: bool = false
+    pub drag_active: bool = false
+    pub screen_w: i32 = 0i32
+    pub screen_h: i32 = 0i32
+}
+
+@derive(Copy, Eq)
+pub enum Msg {
+    Start
+    Tick
+    MarkSeen
+    OpenSettings
+    Close
+    Noop
+    ToggleCompact
+    OpacityPct(u64)
+    DragStart
+    DragMove(i32, i32)
+    DragEnd(i32, i32)
+    DragCancel
+}
+
+@derive(Copy, Eq)
+pub struct UiState {
+    pub started: bool = false
+    pub ticks: u64 = 0u64
+    pub drag_active: bool = false
+    pub drag_base_x: i32 = 0i32
+    pub drag_base_y: i32 = 0i32
+}
+
+/// Messages of the API-key setup dialog.
+pub enum SetupMsg {
+    Edited(str)
+    Save
+    Clear
+    Cancel
+}
+
+@derive(Copy, Eq)
+pub struct SetupUi {}
+
+pub struct SetupState {
+    pub draft: str = ""
+    pub saved: bool = false
+    pub clear: bool = false
+    pub error: bool = false
+    pub has_saved: bool = false
+    pub env_present: bool = false
+}
+
+pub struct SetupOutcome {
+    pub saved: bool = false
+    pub clear: bool = false
+    pub key: str = ""
+}
+
+/// Applies one setup-dialog message to the pure setup state; returns true when the dialog closes.
+pub fn setup_apply(mut st: SetupState, move msg: SetupMsg) -> bool {
+    match msg {
+        .Edited(text) => {
+            let next: str = apply_masked_edit(st.draft, text)
+            st.draft = next
+            st.error = false
+            false
+        }
+        .Save => {
+            match validate_api_key(st.draft) {
+                .Some(k) => {
+                    st.draft = k
+                    st.saved = true
+                    st.clear = false
+                    st.error = false
+                    true
+                }
+                .None => {
+                    st.error = true
+                    st.saved = false
+                    false
+                }
+            }
+        }
+        .Clear => {
+            st.clear = true
+            st.saved = false
+            st.error = false
+            true
+        }
+        .Cancel => {
+            st.saved = false
+            st.clear = false
+            true
+        }
+    }
+}
+
+pub fn setup_outcome(st: SetupState) -> SetupOutcome {
+    if st.saved {
+        SetupOutcome { saved: true, clear: false, key: st.draft.clone() }
+    } else if st.clear {
+        SetupOutcome { saved: false, clear: true, key: "" }
+    } else {
+        SetupOutcome { saved: false, clear: false, key: "" }
+    }
+}
+
+/// Marks every current event as seen, keeping history and flagging the ack for persistence.
+pub fn mark_all_seen(visao: std.sync.Shared<std.sync.Mutex<Visao>>) {
+    std.sync.Shared.with_mutex<Visao, ()>(visao, { mut x: Visao =>
+        if x.catalog.next_seq > 1u64 {
+            x.catalog.ack_seq = x.catalog.next_seq - 1u64
+            x.ack_dirty = true
+        }
+    })
+}
+
+pub fn initial_visao(state: PersistedState, key_missing: bool) -> Visao {
+    let last_catalog: Option<u64> = match state.catalog {
+        .Some(c) => .Some(c.fetched_at)
+        .None => .None
+    }
+    Visao {
+        quota: QuotaView { key_missing }
+        catalog: CatalogView {
+            last_success_at: last_catalog
+            snapshot_present: state.catalog is .Some(_)
+            next_seq: state.next_seq
+            ack_seq: state.ack_seq
+            events: state.events.clone()
+        }
+    }
+}

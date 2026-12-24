@@ -1,0 +1,329 @@
+/// Background polling worker: HTTP GETs, validation, diff, persistence and shared-state publishing.
+/// Runs in a `std.tasks` task; never touches the UI thread. Only real egress is here.
+namespace opencode_go_widget_blood
+
+enum FetchOutcome {
+    Ok { status: u16, body: str, retry_after: Option<u64> }
+    Failed { error: UiError }
+}
+
+priv fn ui_state_save_error() -> UiError {
+    UiError { kind: .State, message: MSG_STATE_SAVE, http_status: .None }
+}
+
+priv fn truncate_120(s: str) -> str {
+    if s.len <= 120u64 { return s.clone() }
+    let b: [u8] = s
+    let end: u64 = 120u64
+    while end > 0u64 && (b[end] & 0xC0u8) == 0x80u8 { end -= 1u64 }
+    s[0..end].clone()
+}
+
+priv fn error_message_from_body(body: str) -> Option<str> {
+    let root: std.json.Value = try { std.json.Value.parse(body)? } catch { _ => return .None }
+    let err_val = match root.get_view("error") { .None => return .None, .Some(x) => x }
+    let msg_val = match err_val.get_view("message") { .None => return .None, .Some(x) => x }
+    match msg_val.as_str() {
+        .None => .None
+        .Some(m) => if m.len == 0u64 { .None } else { .Some(truncate_120(m)) }
+    }
+}
+
+priv fn status_error(status: u16, body: str) -> UiError {
+    if status == 401u16 {
+        return UiError { kind: .Unauthorized, message: MSG_UNAUTHORIZED, http_status: .Some(status) }
+    }
+    if status == 403u16 {
+        let msg: str = MSG_FORBIDDEN_BASE
+        match error_message_from_body(body) {
+            .Some(detail) => { msg = std.text.concat(std.text.concat(MSG_FORBIDDEN_BASE, ": "), detail) }
+            .None => ()
+        }
+        return UiError { kind: .Forbidden, message: msg, http_status: .Some(status) }
+    }
+    if status == 429u16 {
+        return UiError { kind: .RateLimited, message: MSG_RATE_LIMITED, http_status: .Some(status) }
+    }
+    let text: str = "HTTP $status"
+    UiError { kind: .Http, message: text, http_status: .Some(status) }
+}
+
+priv fn request_error_to_ui(kind: http.RequestError) -> UiError {
+    match kind {
+        .Timeout { .. } => UiError { kind: .Timeout, message: MSG_TIMEOUT }
+        _ => UiError { kind: .Network, message: MSG_NETWORK }
+    }
+}
+
+priv fn response_error_to_ui(kind: http.ResponseError, endpoint: str) -> UiError {
+    match kind {
+        .BodyTooLarge { .. } => UiError { kind: .InvalidResponse, message: MSG_TOO_LARGE }
+        _ => {
+            let msg: str = if endpoint == USAGE_ENDPOINT { MSG_INVALID_USAGE } else { MSG_INVALID_MODELS }
+            UiError { kind: .InvalidResponse, message: msg }
+        }
+    }
+}
+
+priv fn parse_retry_after(raw: Option<str>) -> Option<u64> {
+    match raw {
+        .None => .None
+        .Some(s) => {
+            let t: str = std.text.trim(s)
+            if t.len == 0u64 { return .None }
+            try { .Some(std.text.parse_u64(t)?) } catch { _ => .None }
+        }
+    }
+}
+
+priv fn do_get(url: str, endpoint: str, key: Option<str>, max_bytes: u64) -> FetchOutcome needs { http.Client } {
+    let timeout: http.ClientTimeout = http.ClientTimeout {
+        connect_ms: REQUEST_CONNECT_MS
+        headers_ms: REQUEST_HEADERS_MS
+        total_ms: REQUEST_TOTAL_MS
+        idle_ms: REQUEST_IDLE_MS
+    }
+    let req0: http.ClientRequest = http.ClientRequest.get(url)
+        .with_timeout(timeout)
+        .with_max_response_bytes(max_bytes)
+    let req1: http.ClientRequest = try { req0.with_header("Accept", "application/json")? } catch {
+        _ => return .Failed { error: UiError { kind: .Network, message: MSG_NETWORK } }
+    }
+    let req2: http.ClientRequest = try { req1.with_header("User-Agent", USER_AGENT)? } catch {
+        _ => return .Failed { error: UiError { kind: .Network, message: MSG_NETWORK } }
+    }
+    let req3: http.ClientRequest = match key {
+        .None => req2
+        .Some(k) => {
+            let auth: str = "Bearer ${k}"
+            try { req2.with_header("Authorization", auth)? } catch {
+                _ => return .Failed { error: UiError { kind: .Unauthorized, message: MSG_UNAUTHORIZED } }
+            }
+        }
+    }
+    let resp: http.ClientResponse = try { http.Client.execute(req3)? } catch {
+        http.ClientError.Request { kind, .. } => return .Failed { error: request_error_to_ui(kind) }
+        http.ClientError.Response { kind, .. } => return .Failed { error: response_error_to_ui(kind, endpoint) }
+    }
+    let retry_after: Option<u64> = parse_retry_after(resp.header("Retry-After"))
+    let body: str = try { resp.text()? } catch {
+        http.ClientError.Response { kind, .. } => return .Failed { error: response_error_to_ui(kind, endpoint) }
+        _ => return .Failed { error: UiError { kind: .InvalidResponse, message: if endpoint == USAGE_ENDPOINT { MSG_INVALID_USAGE } else { MSG_INVALID_MODELS } } }
+    }
+    FetchOutcome.Ok { status: resp.status, body, retry_after }
+}
+
+fn now_secs() -> u64 needs { std.sys.Clock } {
+    let ns: i64 = std.sys.Clock.wall().ns
+    if ns <= 0i64 { 0u64 } else { (ns / 1_000_000_000i64).to_u64() }
+}
+
+priv fn retry_delay_ns(base_ns: u64, retry_after: Option<u64>) -> u64 {
+    match retry_after {
+        .None => base_ns
+        .Some(seconds) => {
+            if seconds == 0u64 { return base_ns }
+            if seconds > 31_536_000u64 { return base_ns }
+            let ns: u64 = seconds * 1_000_000_000u64
+            if ns > base_ns { ns } else { base_ns }
+        }
+    }
+}
+
+priv fn set_quota_error(visao: std.sync.Shared<std.sync.Mutex<Visao>>, err: UiError, at_secs: u64) {
+    std.sync.Shared.with_mutex<Visao, ()>(visao, { mut v: Visao =>
+        v.quota.error = .Some(err.clone())
+        v.quota.last_attempt_at = .Some(at_secs)
+    })
+}
+
+priv fn set_quota_success(visao: std.sync.Shared<std.sync.Mutex<Visao>>, snapshot: QuotaSnapshot, at_secs: u64) {
+    std.sync.Shared.with_mutex<Visao, ()>(visao, { mut v: Visao =>
+        v.quota.last_good = .Some(snapshot.clone())
+        v.quota.error = .None
+        v.quota.last_success_at = .Some(at_secs)
+        v.quota.last_attempt_at = .Some(at_secs)
+    })
+}
+
+/// One usage attempt. Returns the monotonic deadline for the next attempt.
+priv fn fetch_usage_once(visao: std.sync.Shared<std.sync.Mutex<Visao>>, key: str) -> u64 needs { std.sys.Clock, http.Client } {
+    let outcome: FetchOutcome = do_get(USAGE_URL, USAGE_ENDPOINT, .Some(key.clone()), USAGE_MAX_RESPONSE_BYTES)
+    let done_secs: u64 = now_secs()
+    let monotonic_now: u64 = std.sys.Clock.now()
+    match outcome {
+        .Failed { error } => {
+            set_quota_error(visao, error, done_secs)
+            monotonic_now + USAGE_INTERVAL_NS
+        }
+        .Ok { status, body, retry_after } => {
+            if status >= 200u16 && status < 300u16 {
+                let parsed: Option<QuotaSnapshot> = try { .Some(parse_usage(body)?) } catch { _ => .None }
+                match parsed {
+                    .Some(q) => {
+                        let snapshot: QuotaSnapshot = q.clone()
+                        snapshot.fetched_at = done_secs
+                        set_quota_success(visao, snapshot, done_secs)
+                        monotonic_now + USAGE_INTERVAL_NS
+                    }
+                    .None => {
+                        set_quota_error(visao, UiError { kind: .InvalidResponse, message: MSG_INVALID_USAGE }, done_secs)
+                        monotonic_now + USAGE_INTERVAL_NS
+                    }
+                }
+            } else {
+                let err: UiError = status_error(status, body)
+                let limit: bool = err.kind is .RateLimited
+                let next_ns: u64 = if limit { retry_delay_ns(USAGE_INTERVAL_NS, retry_after) } else { USAGE_INTERVAL_NS }
+                set_quota_error(visao, err, done_secs)
+                monotonic_now + next_ns
+            }
+        }
+    }
+}
+
+priv fn persist_state(parent: str, dir: str, path: str, state: PersistedState) -> bool needs { std.sys.Fs } {
+    let dir_ready: bool = try { std.sys.Fs.exists(dir)? } catch { _ => false }
+    if !dir_ready {
+        if parent.len > 0u64 {
+            let _ = try { std.sys.Fs.make_dir_all(parent)?; true } catch { _ => false }
+        }
+        let created: bool = try { std.sys.Fs.create_dir_mode(dir, 448u32)?; true } catch { _ => false }
+        if !created {
+            let now_ready: bool = try { std.sys.Fs.exists(dir)? } catch { _ => false }
+            if !now_ready { return false }
+        }
+    }
+    let text: str = encode_state(state)
+    try { std.sys.write_text(path, text)?; true } catch { _ => false }
+}
+
+priv fn set_catalog_error(visao: std.sync.Shared<std.sync.Mutex<Visao>>, err: UiError) {
+    std.sync.Shared.with_mutex<Visao, ()>(visao, { mut v: Visao =>
+        v.catalog.error = .Some(err.clone())
+    })
+}
+
+/// One models attempt. Returns the updated state and the monotonic deadline for the next attempt.
+priv fn fetch_models_once(
+    visao: std.sync.Shared<std.sync.Mutex<Visao>>,
+    move state: PersistedState,
+    parent: str,
+    dir: str,
+    path: str,
+) -> (PersistedState, u64) needs { std.sys.Clock, std.sys.Fs, http.Client } {
+    let outcome: FetchOutcome = do_get(MODELS_URL, MODELS_ENDPOINT, .None, MODELS_MAX_RESPONSE_BYTES)
+    let done_secs: u64 = now_secs()
+    let monotonic_now: u64 = std.sys.Clock.now()
+    match outcome {
+        .Failed { error } => {
+            set_catalog_error(visao, error)
+            (move state, monotonic_now + MODELS_INTERVAL_NS)
+        }
+        .Ok { status, body, retry_after } => {
+            if !(status >= 200u16 && status < 300u16) {
+                let err: UiError = status_error(status, body)
+                let limit: bool = err.kind is .RateLimited
+                let next_ns: u64 = if limit { retry_delay_ns(MODELS_INTERVAL_NS, retry_after) } else { MODELS_INTERVAL_NS }
+                set_catalog_error(visao, err)
+                return (move state, monotonic_now + next_ns)
+            }
+            let parsed: Option<CatalogSnapshot> = try { .Some(parse_catalog(body)?) } catch { _ => .None }
+            match parsed {
+                .None => {
+                    set_catalog_error(visao, UiError { kind: .InvalidResponse, message: MSG_INVALID_MODELS })
+                    (move state, monotonic_now + MODELS_INTERVAL_NS)
+                }
+                .Some(new_snapshot) => {
+                    if catalog_empty_guard(state.catalog, new_snapshot) {
+                        set_catalog_error(visao, UiError { kind: .InvalidResponse, message: MSG_INVALID_MODELS })
+                        return (move state, monotonic_now + MODELS_INTERVAL_NS)
+                    }
+                    let next_state: PersistedState = apply_catalog_fetch(move state, new_snapshot, done_secs)
+                    let saved: bool = persist_state(parent, dir, path, next_state)
+                    std.sync.Shared.with_mutex<Visao, ()>(visao, { mut v: Visao =>
+                        v.catalog.last_success_at = .Some(done_secs)
+                        v.catalog.error = .None
+                        v.catalog.persist_error = if saved { .None } else { .Some(ui_state_save_error()) }
+                        v.catalog.snapshot_present = true
+                        v.catalog.next_seq = next_state.next_seq
+                        v.catalog.events = next_state.events.clone()
+                    })
+                    (move next_state, monotonic_now + MODELS_INTERVAL_NS)
+                }
+            }
+        }
+    }
+}
+
+/// Worker body: polls usage (when a key exists) and models, persists ack, exits on `Visao.quit`.
+pub fn worker(
+    move visao: std.sync.Shared<std.sync.Mutex<Visao>>,
+    key: Option<str>,
+    parent: str,
+    dir: str,
+    path: str,
+    prefs_path: str,
+    move initial: PersistedState,
+) needs { std.sys.Clock, std.sys.Fs, http.Client } {
+    defer std.sync.Shared.release_mutex(move visao)
+    let state: PersistedState = initial
+    let start_ns: u64 = std.sys.Clock.now()
+    let next_usage: u64 = start_ns
+    let next_models: u64 = start_ns
+    let ack_retry_until: u64 = 0u64
+    loop {
+        let (quit, dirty, ack_seq, prefs_dirty, prefs_rev, prefs_snapshot): (bool, bool, u64, bool, u64, UiPrefs) = std.sync.Shared.with_mutex<Visao, (bool, bool, u64, bool, u64, UiPrefs)>(visao, { mut v: Visao =>
+            (v.quit, v.ack_dirty, v.catalog.ack_seq, v.prefs_dirty, v.prefs_rev, v.prefs)
+        })
+        if quit { break }
+        let now_ns: u64 = std.sys.Clock.now()
+        if dirty && now_ns >= ack_retry_until {
+            state.ack_seq = ack_seq
+            let saved: bool = persist_state(parent, dir, path, state)
+            std.sync.Shared.with_mutex<Visao, ()>(visao, { mut v: Visao =>
+                if saved {
+                    if v.catalog.ack_seq == ack_seq { v.ack_dirty = false }
+                    v.catalog.persist_error = .None
+                } else {
+                    v.catalog.persist_error = .Some(ui_state_save_error())
+                }
+            })
+            if !saved { ack_retry_until = now_ns + 1_000_000_000u64 }
+        }
+        if prefs_dirty {
+            let saved_prefs: bool = save_prefs(parent, dir, prefs_path, prefs_snapshot)
+            if saved_prefs {
+                std.sync.Shared.with_mutex<Visao, ()>(visao, { mut v: Visao =>
+                    if v.prefs_rev == prefs_rev { v.prefs_dirty = false }
+                })
+            }
+        }
+        match key {
+            .None => ()
+            .Some(k) => {
+                if now_ns >= next_usage {
+                    let next: u64 = fetch_usage_once(visao, k)
+                    next_usage = next
+                }
+            }
+        }
+        if now_ns >= next_models {
+            let (updated, next_m): (PersistedState, u64) = fetch_models_once(visao, move state, parent, dir, path)
+            state = updated
+            next_models = next_m
+        }
+        std.sys.Clock.sleep(std.time.millis(WORKER_SLEEP_MS))
+    }
+    // Best-effort final flush of ack and UI preferences changed just before closing.
+    let (dirty, ack_seq, prefs_dirty, prefs_snapshot): (bool, u64, bool, UiPrefs) = std.sync.Shared.with_mutex<Visao, (bool, u64, bool, UiPrefs)>(visao, { mut v: Visao =>
+        (v.ack_dirty, v.catalog.ack_seq, v.prefs_dirty, v.prefs)
+    })
+    if dirty {
+        state.ack_seq = ack_seq
+        let _ = persist_state(parent, dir, path, state)
+    }
+    if prefs_dirty {
+        let _ = save_prefs(parent, dir, prefs_path, prefs_snapshot)
+    }
+}

@@ -1,0 +1,360 @@
+/// Entry point: resolves the API key (widget-saved file or environment), runs the optional
+/// in-app key setup dialog, starts the worker task and the HUD.
+namespace opencode_go_widget_blood
+
+priv fn read_env_key() -> Option<str> needs { std.sys.Env } {
+    match std.sys.Env.var("OPENCODE_API_KEY") {
+        .None => .None
+        .Some(raw) => validate_api_key(raw)
+    }
+}
+
+priv fn state_base() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("XDG_STATE_HOME") {
+        .Some(x) => if std.text.starts_with(x, "/") { x.clone() } else { fallback_state_base() }
+        .None => fallback_state_base()
+    }
+}
+
+priv fn fallback_state_base() -> str needs { std.sys.Env } {
+    let home: str = std.sys.Env.var("HOME") ?? ""
+    if std.text.starts_with(home, "/") { "${home}/.local/state" } else { ".local/state" }
+}
+
+priv fn log_stderr(msg: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(msg)
+}
+
+priv fn load_state(state_path: str) -> PersistedState needs { std.sys.Fs, std.sys.Stdio } {
+    let exists: bool = try { std.sys.Fs.exists(state_path)? } catch { _ => false }
+    if !exists { return fresh_state() }
+    let text_opt: Option<str> = try { .Some(std.sys.Fs.read_text(state_path)?) } catch { _ => .None }
+    let loaded: Option<PersistedState> = match text_opt {
+        .None => .None
+        .Some(text) => decode_state(text)
+    }
+    match loaded {
+        .Some(state) => state
+        .None => {
+            log_stderr(MSG_STATE_INVALID)
+            fresh_state()
+        }
+    }
+}
+
+/// Pure UI message handler, shared by the live loop and unit tests.
+pub fn on_msg(mut s: UiState, move msg: Msg, move cmds: ui.Cmds<Msg>, visao: std.sync.Shared<std.sync.Mutex<Visao>>) -> ui.Cmds<Msg> {
+    match msg {
+        .Start => {
+            if !s.started {
+                s.started = true
+                cmds.after(std.time.millis(TICK_INTERVAL_MS), .Tick)
+            }
+            cmds
+        }
+        .Tick => {
+            s.ticks += 1u64
+            cmds.after(std.time.millis(TICK_INTERVAL_MS), .Tick)
+            cmds
+        }
+        .MarkSeen => {
+            mark_all_seen(visao)
+            cmds
+        }
+        .OpenSettings => {
+            std.sync.Shared.with_mutex<Visao, ()>(visao, { mut x: Visao => x.reopen_settings = true })
+            cmds.quit()
+            cmds
+        }
+        .Close => {
+            std.sync.Shared.with_mutex<Visao, ()>(visao, { mut x: Visao => x.quit = true })
+            cmds.quit()
+            cmds
+        }
+        .Noop => cmds,
+        .ToggleCompact => {
+            std.sync.Shared.with_mutex<Visao, ()>(visao, { mut x: Visao =>
+                x.prefs.compact = !x.prefs.compact
+                x.prefs_dirty = true
+                x.prefs_rev += 1u64
+                x.resize_pending = true
+            })
+            cmds
+        }
+        .OpacityPct(pct) => {
+            let next: f32 = opacity_from_pct(pct)
+            std.sync.Shared.with_mutex<Visao, ()>(visao, { mut x: Visao =>
+                if clamp_opacity(x.prefs.opacity) != next {
+                    x.prefs.opacity = next
+                    x.prefs_dirty = true
+                    x.prefs_rev += 1u64
+                }
+            })
+            cmds
+        }
+        .DragStart => {
+            if !s.drag_active {
+                let (ox, oy) = std.sync.Shared.with_mutex<Visao, (i32, i32)>(visao, { mut x: Visao =>
+                    let ww: i32 = std.f32.round(window_width(x.prefs.compact)).to_i32()
+                    let wh: i32 = std.f32.round(window_height(x.prefs.compact)).to_i32()
+                    let (px, py) = origin_from_prefs(x.prefs, x.screen_w, x.screen_h, ww, wh)
+                    x.drag_active = true
+                    (px, py)
+                })
+                s.drag_active = true
+                s.drag_base_x = ox
+                s.drag_base_y = oy
+            }
+            cmds
+        }
+        .DragMove(dx, dy) => {
+            let _ = dx
+            let _ = dy
+            cmds
+        }
+        .DragEnd(dx, dy) => {
+            let base_x: i32 = s.drag_base_x
+            let base_y: i32 = s.drag_base_y
+            let was_active: bool = s.drag_active
+            s.drag_active = false
+            let moved: bool = if was_active {
+                std.sync.Shared.with_mutex<Visao, bool>(visao, { mut x: Visao =>
+                    let ww: i32 = std.f32.round(window_width(x.prefs.compact)).to_i32()
+                    let wh: i32 = std.f32.round(window_height(x.prefs.compact)).to_i32()
+                    let raw_x: i32 = base_x + dx
+                    let raw_y: i32 = base_y + dy
+                    let (nx, ny) = clamp_origin(raw_x, raw_y, x.screen_w, x.screen_h, ww, wh)
+                    x.drag_active = false
+                    if nx != base_x || ny != base_y {
+                        x.prefs.x = .Some(nx)
+                        x.prefs.y = .Some(ny)
+                        x.prefs_dirty = true
+                        x.prefs_rev += 1u64
+                        x.reopen_move = true
+                        true
+                    } else { false }
+                })
+            } else { false }
+            if moved { cmds.quit() }
+            cmds
+        }
+        .DragCancel => {
+            s.drag_active = false
+            std.sync.Shared.with_mutex<Visao, ()>(visao, { mut x: Visao => x.drag_active = false })
+            cmds
+        }
+    }
+}
+
+/// Pure handler for the key setup dialog messages.
+pub fn on_setup(setup: std.sync.Shared<std.sync.Mutex<SetupState>>, move msg: SetupMsg, move cmds: ui.Cmds<SetupMsg>) -> ui.Cmds<SetupMsg> {
+    let closed: bool = match move msg {
+        .Edited(text) => std.sync.Shared.with_mutex<SetupState, bool>(setup, { mut x: SetupState =>
+            let next: str = apply_masked_edit(x.draft, text)
+            x.draft = next
+            x.error = false
+            false
+        })
+        .Save => std.sync.Shared.with_mutex<SetupState, bool>(setup, { mut x: SetupState =>
+            match validate_api_key(x.draft) {
+                .Some(k) => {
+                    x.draft = k
+                    x.saved = true
+                    x.clear = false
+                    x.error = false
+                    true
+                }
+                .None => {
+                    x.error = true
+                    x.saved = false
+                    false
+                }
+            }
+        })
+        .Clear => std.sync.Shared.with_mutex<SetupState, bool>(setup, { mut x: SetupState =>
+            x.clear = true
+            x.saved = false
+            x.error = false
+            true
+        })
+        .Cancel => std.sync.Shared.with_mutex<SetupState, bool>(setup, { mut x: SetupState =>
+            x.saved = false
+            x.clear = false
+            true
+        })
+    }
+    if closed { cmds.quit() }
+    cmds
+}
+
+/// Runs the key setup dialog (a normal keyboard-focusable standard window) and returns the user's
+/// decision without touching the filesystem.
+priv fn run_setup(has_saved: bool, env_present: bool, start_error: bool) -> SetupOutcome needs { ui.WindowHost } {
+    let win = ui.Window.open(460.0, 310.0, "OpenCode Go Blood Widget — Chave da API", ui.tokens.Theme.Dark, ui.SurfaceMode.Standard {})
+    if !win.is_open() { return SetupOutcome {} }
+    let w = move win
+    let scene = ui.Scene.open<SetupMsg>(64u64, 460.0, 310.0)
+    let setup: std.sync.Shared<std.sync.Mutex<SetupState>> =
+        std.sync.Shared.new_mutex<SetupState>(SetupState { has_saved, env_present, error: start_error })
+    let setup_ui: SetupUi = SetupUi {}
+    w.run_with(mut scene, mut setup_ui, 16u64,
+        { _s: SetupUi, mut v: ui.View<SetupMsg> =>
+            let snap: SetupState = std.sync.Shared.with_mutex<SetupState, SetupState>(setup, { mut x: SetupState => x.clone() })
+            draw_setup(snap, mut v)
+        },
+        { mut _s: SetupUi, move msg: SetupMsg, move cmds: ui.Cmds<SetupMsg> => on_setup(setup, move msg, move cmds) })
+    w.close()
+    let out: SetupOutcome = std.sync.Shared.with_mutex<SetupState, SetupOutcome>(setup, { mut x: SetupState => setup_outcome(x) })
+    std.sync.Shared.release_mutex(move setup)
+    out
+}
+
+/// Applies a live logical-size change to the open HUD and queues a resize event for the scene.
+priv fn apply_resize(handle: u64, w: f32, h: f32) needs { ui.WindowHost } {
+    let wu: u32 = std.f32.round(w).to_u32()
+    let hu: u32 = std.f32.round(h).to_u32()
+    ui.WindowHost.set_logical_size(handle, wu, hu)
+    let _ = ui.WindowHost.post_event(handle, ui.engine.EV_RESIZE.to_u64(), 0u64, (wu * 16u32).to_i64(), (hu * 16u32).to_i64())
+}
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.Host,
+        http.DnsLookup,
+        http.ClientFetch(http.ClientFetchConfig.default()),
+        ui.WindowHost,
+        ui.WaylandHost,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        let env_key: Option<str> = read_env_key()
+        let env_present: bool = env_key is .Some(_)
+        let base: str = state_base()
+        let dir: str = "${base}/opencode-go-widget-blood"
+        let state_path: str = "${dir}/state.json"
+        let key_path: str = key_file_path(dir)
+        let prefs_path: str = ui_prefs_path(dir)
+        let prefs: UiPrefs = load_prefs(prefs_path)
+        // First run without either key source opens the in-app setup directly.
+        let need_setup: bool = key_source(read_saved_key(key_path), env_key) is KeySource.None
+        let setup_error: bool = false
+        let finished: bool = false
+        let rc: u8 = 0u8
+        while !finished {
+            if need_setup {
+                let has_saved_now: bool = read_saved_key(key_path) is .Some(_)
+                let outcome: SetupOutcome = run_setup(has_saved_now, env_present, setup_error)
+                setup_error = false
+                if outcome.saved {
+                    if !save_saved_key(base, dir, key_path, outcome.key) {
+                        log_stderr("falha ao salvar a chave")
+                        setup_error = true
+                        continue
+                    }
+                }
+                if outcome.clear {
+                    if !clear_saved_key(key_path) {
+                        log_stderr("falha ao remover a chave salva")
+                        setup_error = true
+                        continue
+                    }
+                }
+                need_setup = false
+            }
+
+            let key: Option<str> = resolve_api_key(read_saved_key(key_path), env_key)
+            let key_missing: bool = key is .None
+            let loaded: PersistedState = load_state(state_path)
+            let initial: Visao = initial_visao(loaded, key_missing)
+            initial.prefs = prefs
+            let shared: std.sync.Shared<std.sync.Mutex<Visao>> = std.sync.Shared.new_mutex<Visao>(initial)
+            let (win_w_f, win_h_f): (f32, f32) = window_size(prefs.compact)
+            let opts: ui.WaylandOptions = match (prefs.x, prefs.y) {
+                (.Some(x), .Some(y)) => ui.WaylandOptions {
+                    layer: .Some(.Top)
+                    top: .Some(y)
+                    right: .None
+                    bottom: .None
+                    left: .Some(x)
+                    exclusive_zone: 0
+                    keyboard: .None
+                    output: .None
+                }
+                _ => ui.WaylandOptions {
+                    layer: .Some(.Top)
+                    top: .None
+                    right: .Some(EDGE_MARGIN)
+                    bottom: .Some(EDGE_MARGIN)
+                    left: .None
+                    exclusive_zone: 0
+                    keyboard: .None
+                    output: .None
+                }
+            }
+            let win = ui.Window.open_layer(win_w_f, win_h_f, "OpenCode Go Blood Widget", ui.tokens.Theme.Dark, ui.SurfaceMode.FloatingPanel {}, opts)
+            if !win.is_open() {
+                log_stderr("falha ao abrir a janela do widget")
+                std.sync.Shared.release_mutex(move shared)
+                rc = 2u8
+                break
+            }
+            let screen_w: i32 = 0i32
+            let screen_h: i32 = 0i32
+            match win.window_display() {
+                .Some(dm) => {
+                    let vr: ui.Rect = dm.visible_rect()
+                    screen_w = std.f32.round(vr.w).to_i32()
+                    screen_h = std.f32.round(vr.h).to_i32()
+                }
+                .None => ()
+            }
+            std.sync.Shared.with_mutex<Visao, ()>(shared, { mut x: Visao =>
+                x.screen_w = screen_w
+                x.screen_h = screen_h
+            })
+            let scene = ui.Scene.open<Msg>(256u64, win_w_f, win_h_f)
+            let w = move win
+            let handle: u64 = w.host_handle()
+            let ui_state: UiState = UiState {}
+            scope {
+                let task: std.tasks.Task<(), std.tasks.NoError> = fork {
+                    worker(shared.share(), key.clone(), base.clone(), dir.clone(), state_path.clone(), prefs_path.clone(), loaded.clone())
+                }
+                // Seed the single recurring UI tick: a synthetic Escape triggers Msg.Start once.
+                let _ = w.post_event(ui.engine.EV_KEY, 0u32, ui.engine.HOST_KEY_ESCAPE, 0)
+                w.run_with(mut scene, mut ui_state, 16u64,
+                    { s: UiState, mut v: ui.View<Msg> =>
+                        let _ = s
+                        let snapshot: Visao = std.sync.Shared.with_mutex<Visao, Visao>(shared, { mut x: Visao => x.clone() })
+                        draw_widget(snapshot, mut v)
+                    },
+                    { mut s: UiState, move msg: Msg, move cmds: ui.Cmds<Msg> =>
+                        let out: ui.Cmds<Msg> = on_msg(mut s, move msg, move cmds, shared)
+                        let pending: Option<(f32, f32)> = std.sync.Shared.with_mutex<Visao, Option<(f32, f32)>>(shared, { mut x: Visao =>
+                            if x.resize_pending {
+                                x.resize_pending = false
+                                .Some(window_size(x.prefs.compact))
+                            } else { .None }
+                        })
+                        match pending {
+                            .Some((nw, nh)) => apply_resize(handle, nw, nh)
+                            .None => ()
+                        }
+                        out
+                    })
+                std.sync.Shared.with_mutex<Visao, ()>(shared, { mut x: Visao => x.quit = true })
+                std.tasks.Task.join_ok(move task)
+            }
+            w.close()
+            let (reopen_settings, reopen_move, prefs_dirty, prefs_latest): (bool, bool, bool, UiPrefs) = std.sync.Shared.with_mutex<Visao, (bool, bool, bool, UiPrefs)>(shared, { mut x: Visao =>
+                (x.reopen_settings, x.reopen_move, x.prefs_dirty, x.prefs)
+            })
+            if prefs_dirty {
+                let _ = save_prefs(base.clone(), dir.clone(), prefs_path.clone(), prefs_latest)
+            }
+            std.sync.Shared.release_mutex(move shared)
+            prefs = prefs_latest
+            if reopen_settings { need_setup = true } else if reopen_move { continue } else { finished = true }
+        }
+        rc
+    }
+}

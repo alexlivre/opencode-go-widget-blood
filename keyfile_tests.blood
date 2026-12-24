@@ -1,0 +1,106 @@
+namespace opencode_go_widget_blood
+
+test "validate_api_key trims and accepts only visible ASCII tokens" {
+    assert validate_api_key("  sk-abc_123.xyz  ") == .Some("sk-abc_123.xyz")
+    assert validate_api_key("") is .None
+    assert validate_api_key("   \n\t ") is .None
+    assert validate_api_key("sk with space") is .None
+    assert validate_api_key("sk\nnext") is .None
+    assert validate_api_key("sk-é") is .None
+    let too_long: str = ""
+    let i: u64 = 0u64
+    while i < KEY_MAX_BYTES + 1u64 {
+        too_long.push("a")
+        i += 1u64
+    }
+    assert validate_api_key(too_long) is .None
+}
+
+test "mask_key hides every key byte as a star" {
+    assert mask_key("") == ""
+    assert mask_key("abc") == "***"
+    assert mask_key("sk-123456") == "*********"
+    assert mask_key("abc").len == 3u64
+}
+
+test "apply_masked_edit reconstructs typed, pasted, inserted and deleted edits" {
+    assert apply_masked_edit("abc", "***d") == "abcd"
+    assert apply_masked_edit("abc", "****") == "abc*"
+    assert apply_masked_edit("abcd", "***") == "abc"
+    assert apply_masked_edit("abcd", "**X**") == "abXcd"
+    assert apply_masked_edit("abcd", "**XY**") == "abXYcd"
+    assert apply_masked_edit("abcd", "**z*") == "abzd"
+    assert apply_masked_edit("abcd", "**XY*") == "abXYd"
+    assert apply_masked_edit("abcd", "abc") == "abc"
+    assert apply_masked_edit("abc", "12345") == "12345"
+    assert apply_masked_edit("", "abc") == "abc"
+    assert apply_masked_edit("", "") == ""
+    // Non-ASCII input is ignored (the API-key token charset is ASCII); the next frame re-masks.
+    assert apply_masked_edit("abc", "**é**") == "abc"
+    assert apply_masked_edit("abc", "***é") == "abc"
+}
+
+test "saved key wins over the environment variable and source is reported" {
+    assert resolve_api_key(.Some("saved-key"), .Some("env-key")) == .Some("saved-key")
+    assert resolve_api_key(.None, .Some("env-key")) == .Some("env-key")
+    assert resolve_api_key(.Some("saved-key"), .None) == .Some("saved-key")
+    assert resolve_api_key(.None, .None) is .None
+    assert key_source(.Some("saved-key"), .Some("env-key")) is KeySource.Saved
+    assert key_source(.None, .Some("env-key")) is KeySource.Env
+    assert key_source(.None, .None) is KeySource.None
+}
+
+test "saved key file round-trips and clear is idempotent" {
+    provide { std.sys.MemFs } {
+        let dir: str = "/tmp/keydir"
+        let path: str = key_file_path(dir)
+        assert path == "/tmp/keydir/api_key"
+        assert read_saved_key(path) is .None
+        assert save_saved_key("/tmp", dir, path, "sk-widget-test")
+        assert read_saved_key(path) == .Some("sk-widget-test")
+        // Invalid keys are refused without overwriting the good one.
+        assert !save_saved_key("/tmp", dir, path, "bad key")
+        assert read_saved_key(path) == .Some("sk-widget-test")
+        assert clear_saved_key(path)
+        assert read_saved_key(path) is .None
+        assert clear_saved_key(path)
+    }
+}
+
+test "setup_apply masks edits, validates on save, supports clear and cancel" {
+    let st: SetupState = SetupState { has_saved: true, env_present: true }
+    assert !setup_apply(mut st, .Edited("abc"))
+    assert st.draft == "abc" && !st.error
+    assert setup_apply(mut st, .Save)
+    assert st.saved && st.draft == "abc" && !st.error
+    let out: SetupOutcome = setup_outcome(st)
+    assert out.saved && !out.clear && out.key == "abc"
+
+    let st2: SetupState = SetupState {}
+    assert !setup_apply(mut st2, .Save)
+    assert st2.error && !st2.saved
+    let out2 = setup_outcome(st2)
+    assert !out2.saved && !out2.clear
+
+    let st3: SetupState = SetupState { draft: "abc" }
+    assert setup_apply(mut st3, .Cancel)
+    assert !st3.saved && !st3.clear && st3.draft == "abc"
+    let out3 = setup_outcome(st3)
+    assert !out3.saved && !out3.clear
+
+    let st4: SetupState = SetupState { draft: "abc", saved: true, has_saved: true }
+    assert setup_apply(mut st4, .Clear)
+    assert st4.clear && !st4.saved
+    let out4 = setup_outcome(st4)
+    assert out4.clear && !out4.saved
+}
+
+test "setup_apply trims spaces around a valid saved key" {
+    let st: SetupState = SetupState {}
+    assert !setup_apply(mut st, .Edited("  sk-ok  "))
+    assert st.draft == "  sk-ok  "
+    assert setup_apply(mut st, .Save)
+    assert st.draft == "sk-ok" && st.saved && !st.error
+    let out = setup_outcome(st)
+    assert out.saved && out.key == "sk-ok"
+}

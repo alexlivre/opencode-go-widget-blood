@@ -1,0 +1,662 @@
+/// Pure OpenCode Go data model: parsing, deterministic diff and persisted-state codec.
+/// No I/O, no UI, no services. Everything here is deterministic and unit-testable.
+namespace opencode_go_widget_blood
+
+/// Empty failure type for malformed API payloads.
+@derive(Copy, std.Eq, std.Show)
+pub struct ParseError {}
+
+@derive(std.Eq, std.Show)
+pub struct Meter {
+    pub status: str
+    pub percent: u8
+    pub resets_at: str
+}
+
+@derive(std.Eq, std.Show)
+pub struct QuotaSnapshot {
+    pub rolling: Meter
+    pub weekly: Meter
+    pub monthly: Meter
+    pub fetched_at: u64 = 0u64
+}
+
+@derive(Copy, Eq, Show)
+pub enum Plan {
+    Go
+    GoPlus
+    GoTeams
+}
+
+@derive(Eq, Show)
+pub struct PlanValues {
+    pub go: Option<f64> = .None
+    pub go_plus: Option<f64> = .None
+    pub go_teams: Option<f64> = .None
+}
+
+@derive(Show)
+pub struct ModelRecord {
+    pub id: str
+    pub name: str
+    pub monthly_usage: PlanValues = PlanValues {}
+    pub cost: Option<std.json.Value> = .None
+}
+
+@derive(Show)
+pub struct CatalogSnapshot {
+    pub fetched_at: u64 = 0u64
+    pub models: Vec<ModelRecord> = []
+}
+
+@derive(Copy, Eq, Show)
+pub enum EventKind {
+    Added
+    Removed
+    CreditChanged
+    PriceChanged
+}
+
+@derive(Eq, Show)
+pub struct Change {
+    pub plan: Plan
+    pub old: Option<f64> = .None
+    pub new: Option<f64> = .None
+}
+
+@derive(Show)
+pub struct CatalogEvent {
+    pub seq: u64
+    pub detected_at: u64
+    pub kind: EventKind
+    pub model_id: str
+    pub model_name: str
+    pub changes: Vec<Change> = []
+}
+
+@derive(Show)
+pub struct PersistedState {
+    pub schema_version: u32 = 1u32
+    pub next_seq: u64 = 1u64
+    pub ack_seq: u64 = 0u64
+    pub catalog: Option<CatalogSnapshot> = .None
+    pub events: Vec<CatalogEvent> = []
+}
+
+pub fn fresh_state() -> PersistedState {
+    PersistedState { schema_version: 1u32, next_seq: 1u64, ack_seq: 0u64, catalog: .None, events: [] }
+}
+
+// ---------------------------------------------------------------- JSON helpers
+
+priv fn decode_json(text: str) -> std.json.Value fails { ParseError } {
+    try { std.json.Value.parse(text)? } catch { std.json.Bad { .. } => fail ParseError {} }
+}
+
+priv fn finite_number(v: std.json.Value) -> Option<f64> {
+    if !v.is_number() { return .None }
+    let f: f64 = v.as_f64() ?? 0.0
+    if std.f64.is_finite(f) { .Some(f) } else { .None }
+}
+
+priv fn non_empty_str(v: std.json.Value) -> Option<str> {
+    match v.as_str() {
+        .Some(s) => if s.len == 0u64 { .None } else { .Some(s) }
+        .None => .None
+    }
+}
+
+fn plan_key(p: Plan) -> str {
+    match p {
+        Plan.Go => "go"
+        Plan.GoPlus => "go-plus"
+        Plan.GoTeams => "go-teams"
+    }
+}
+
+fn plan_from_key(s: str) -> Option<Plan> {
+    if s == "go" { return .Some(Plan.Go) }
+    if s == "go-plus" { return .Some(Plan.GoPlus) }
+    if s == "go-teams" { return .Some(Plan.GoTeams) }
+    .None
+}
+
+priv fn parse_meter(usage: std.json.Value, key: str) -> Meter fails { ParseError } {
+    let mv = match usage.get_view(key) {
+        .Some(x) => x,
+        .None => fail ParseError {}
+    }
+    if !mv.is_object() { fail ParseError {} }
+    let status: str = match mv.get_view("status") {
+        .Some(x) => non_empty_str(x) ?? fail ParseError {}
+        .None => fail ParseError {}
+    }
+    let percent_u: u64 = match mv.get_view("percent") {
+        .Some(x) => x.as_u64() ?? fail ParseError {}
+        .None => fail ParseError {}
+    }
+    if percent_u > 100u64 { fail ParseError {} }
+    let resets_at: str = match mv.get_view("resetsAt") {
+        .Some(x) => non_empty_str(x) ?? fail ParseError {}
+        .None => fail ParseError {}
+    }
+    Meter { status, percent: percent_u.to_u8(), resets_at }
+}
+
+/// Strict validation of the `/usage` payload (D-11). Unknown extra fields are ignored.
+pub fn parse_usage(body: str) -> QuotaSnapshot fails { ParseError } {
+    let root: std.json.Value = decode_json(body)?
+    let usage = match root.get_view("usage") {
+        .Some(x) => x,
+        .None => fail ParseError {}
+    }
+    if !usage.is_object() { fail ParseError {} }
+    let rolling = parse_meter(usage, "rolling")?
+    let weekly = parse_meter(usage, "weekly")?
+    let monthly = parse_meter(usage, "monthly")?
+    QuotaSnapshot { rolling, weekly, monthly, fetched_at: 0u64 }
+}
+
+priv fn optional_plan(mu: std.json.Value, key: str) -> Option<f64> fails { ParseError } {
+    match mu.get_view(key) {
+        .None => return .None
+        .Some(x) => {
+            if !x.is_number() { fail ParseError {} }
+            let f: f64 = x.as_f64() ?? 0.0
+            if !std.f64.is_finite(f) { fail ParseError {} }
+            .Some(f)
+        }
+    }
+}
+
+priv fn parse_plans(item: std.json.Value) -> PlanValues fails { ParseError } {
+    let go_val = match item.get_view("go") {
+        .None => return PlanValues {}
+        .Some(x) => x
+    }
+    if go_val.is_null() { return PlanValues {} }
+    if !go_val.is_object() { fail ParseError {} }
+    let mu = match go_val.get_view("monthly_usage") {
+        .None => return PlanValues {}
+        .Some(x) => x
+    }
+    if mu.is_null() { return PlanValues {} }
+    if !mu.is_object() { fail ParseError {} }
+    PlanValues {
+        go: optional_plan(mu, "go")?
+        go_plus: optional_plan(mu, "go-plus")?
+        go_teams: optional_plan(mu, "go-teams")?
+    }
+}
+
+priv fn parse_model(item: std.json.Value) -> ModelRecord fails { ParseError } {
+    if !item.is_object() { fail ParseError {} }
+    let id: str = match item.get_view("id") {
+        .Some(x) => non_empty_str(x) ?? fail ParseError {}
+        .None => fail ParseError {}
+    }
+    let name: str = match item.get_view("name") {
+        .None => id.clone()
+        .Some(x) => match x.as_str() {
+            .Some(s) => if s.len == 0u64 { id.clone() } else { s }
+            .None => fail ParseError {}
+        }
+    }
+    let plans = parse_plans(item)?
+    let cost: Option<std.json.Value> = match item.get_view("cost") {
+        .None => .None
+        .Some(x) => if x.is_null() { .None } else { .Some(x.to_owned()) }
+    }
+    ModelRecord { id, name, monthly_usage: plans, cost }
+}
+
+/// Strict validation of the `/models` payload (D-11), normalized and sorted by `id`.
+pub fn parse_catalog(body: str) -> CatalogSnapshot fails { ParseError } {
+    let root: std.json.Value = decode_json(body)?
+    let data = match root.get_view("data") {
+        .Some(x) => x,
+        .None => fail ParseError {}
+    }
+    if !data.is_array() { fail ParseError {} }
+    let n: u64 = data.len()
+    let models: Vec<ModelRecord> = Vec.new<ModelRecord>()
+    let i: u64 = 0u64
+    while i < n {
+        let item = match data.at_view(i) {
+            .Some(x) => x,
+            .None => fail ParseError {}
+        }
+        models.push(parse_model(item)?)
+        i += 1u64
+    }
+    models.sort_by { a, b => std.text.cmp(a.id, b.id) }
+    let k: u64 = 1u64
+    while k < models.len() {
+        if models[k - 1u64].id == models[k].id { fail ParseError {} }
+        k += 1u64
+    }
+    CatalogSnapshot { fetched_at: 0u64, models }
+}
+
+/// True when `new` is an unexpected empty catalog against a non-empty previous snapshot.
+pub fn catalog_empty_guard(old: Option<CatalogSnapshot>, new: CatalogSnapshot) -> bool {
+    match old {
+        .None => false
+        .Some(prev) => prev.models.len() > 0u64 && new.models.len() == 0u64
+    }
+}
+
+// ---------------------------------------------------------------- cost equality
+
+priv fn value_eq(a: std.json.Value, b: std.json.Value) -> bool {
+    match a {
+        .Null => b is .Null
+        .Bool { value: av } => match b {
+            .Bool { value: bv } => av == bv
+            _ => false
+        }
+        .Str { .. } => match b {
+            .Str { .. } => (a.as_str() ?? "") == (b.as_str() ?? "")
+            _ => false
+        }
+        .Number { .. } => match b {
+            .Number { .. } => a.as_f64() == b.as_f64()
+            _ => false
+        }
+        .List { .. } => {
+            if !b.is_array() { return false }
+            let an: u64 = a.len()
+            if an != b.len() { return false }
+            let i: u64 = 0u64
+            while i < an {
+                let av = match a.at_view(i) { .Some(x) => x, .None => return false }
+                let bv = match b.at_view(i) { .Some(x) => x, .None => return false }
+                if !value_eq(av, bv) { return false }
+                i += 1u64
+            }
+            true
+        }
+        .Object { .. } => {
+            if !b.is_object() { return false }
+            let an: u64 = a.len()
+            if an != b.len() { return false }
+            let keys: buf<str> = match a.clone() {
+                .Object { keys, .. } => keys
+                _ => return false
+            }
+            let i: u64 = 0u64
+            while i < keys.len() {
+                let key: str = keys.get(i).clone()
+                let av = match a.get_view(key) { .Some(x) => x, .None => return false }
+                let bv = match b.get_view(key) { .Some(x) => x, .None => return false }
+                if !value_eq(av, bv) { return false }
+                i += 1u64
+            }
+            true
+        }
+    }
+}
+
+pub fn cost_eq(a: Option<std.json.Value>, b: Option<std.json.Value>) -> bool {
+    match a {
+        .None => b is .None
+        .Some(av) => match b {
+            .None => false
+            .Some(bv) => value_eq(av, bv)
+        }
+    }
+}
+
+priv fn opt_f64_eq(a: Option<f64>, b: Option<f64>) -> bool {
+    match a {
+        .None => b is .None
+        .Some(av) => match b {
+            .None => false
+            .Some(bv) => av == bv
+        }
+    }
+}
+
+// ---------------------------------------------------------------- diff
+
+/// Deterministic catalog diff (D-12): added, removed, credit changed, price changed.
+/// Universe ordered by `id` bytes; for the same id credit comes before price.
+pub fn diff_catalog(old: CatalogSnapshot, new: CatalogSnapshot, detected_at: u64, first_seq: u64) -> Vec<CatalogEvent> {
+    let old_models: Vec<ModelRecord> = old.models.clone()
+    let new_models: Vec<ModelRecord> = new.models.clone()
+    old_models.sort_by { a, b => std.text.cmp(a.id, b.id) }
+    new_models.sort_by { a, b => std.text.cmp(a.id, b.id) }
+    let out: Vec<CatalogEvent> = Vec.new<CatalogEvent>()
+    let i: u64 = 0u64
+    let j: u64 = 0u64
+    while i < old_models.len() || j < new_models.len() {
+        let take_removed: bool = if j >= new_models.len() { i < old_models.len() } else if i >= old_models.len() { false } else { std.text.cmp(old_models[i].id, new_models[j].id) is .Less }
+        let take_added: bool = if i >= old_models.len() { j < new_models.len() } else if j >= new_models.len() { false } else { std.text.cmp(new_models[j].id, old_models[i].id) is .Less }
+        if take_removed {
+            let om = old_models[i]
+            out.push(CatalogEvent {
+                seq: first_seq + out.len()
+                detected_at
+                kind: .Removed
+                model_id: om.id.clone()
+                model_name: om.name.clone()
+                changes: []
+            })
+            i += 1u64
+            continue
+        }
+        if take_added {
+            let nm = new_models[j]
+            out.push(CatalogEvent {
+                seq: first_seq + out.len()
+                detected_at
+                kind: .Added
+                model_id: nm.id.clone()
+                model_name: nm.name.clone()
+                changes: []
+            })
+            j += 1u64
+            continue
+        }
+        let om = old_models[i]
+        let nm = new_models[j]
+        let changes: Vec<Change> = Vec.new<Change>()
+        if !opt_f64_eq(om.monthly_usage.go, nm.monthly_usage.go) {
+            changes.push(Change { plan: .Go, old: om.monthly_usage.go, new: nm.monthly_usage.go })
+        }
+        if !opt_f64_eq(om.monthly_usage.go_plus, nm.monthly_usage.go_plus) {
+            changes.push(Change { plan: .GoPlus, old: om.monthly_usage.go_plus, new: nm.monthly_usage.go_plus })
+        }
+        if !opt_f64_eq(om.monthly_usage.go_teams, nm.monthly_usage.go_teams) {
+            changes.push(Change { plan: .GoTeams, old: om.monthly_usage.go_teams, new: nm.monthly_usage.go_teams })
+        }
+        if changes.len() > 0u64 {
+            out.push(CatalogEvent {
+                seq: first_seq + out.len()
+                detected_at
+                kind: .CreditChanged
+                model_id: nm.id.clone()
+                model_name: nm.name.clone()
+                changes
+            })
+        }
+        if !cost_eq(om.cost, nm.cost) {
+            out.push(CatalogEvent {
+                seq: first_seq + out.len()
+                detected_at
+                kind: .PriceChanged
+                model_id: nm.id.clone()
+                model_name: nm.name.clone()
+                changes: []
+            })
+        }
+        i += 1u64
+        j += 1u64
+    }
+    out
+}
+
+/// Applies a valid catalog fetch: baseline when no previous snapshot, otherwise diff + retention.
+/// Retention keeps the 50 events with the highest `seq`.
+pub fn apply_catalog_fetch(move state: PersistedState, new: CatalogSnapshot, detected_at: u64) -> PersistedState {
+    let snapshot: CatalogSnapshot = new.clone()
+    snapshot.fetched_at = detected_at
+    let previous: Option<CatalogSnapshot> = state.catalog
+    match previous {
+        .None => PersistedState {
+            schema_version: 1u32
+            next_seq: state.next_seq
+            ack_seq: state.ack_seq
+            catalog: .Some(snapshot)
+            events: state.events
+        }
+        .Some(old_snapshot) => {
+            let first_seq: u64 = state.next_seq
+            let drafts: Vec<CatalogEvent> = diff_catalog(old_snapshot, snapshot, detected_at, first_seq)
+            let added: u64 = drafts.len()
+            let events: Vec<CatalogEvent> = state.events
+            for e in move drafts { events.push(e) }
+            let kept: Vec<CatalogEvent> = Vec.new<CatalogEvent>()
+            let start: u64 = if events.len() > MAX_EVENTS { events.len() - MAX_EVENTS } else { 0u64 }
+            let k: u64 = start
+            while k < events.len() {
+                kept.push(events[k].clone())
+                k += 1u64
+            }
+            PersistedState {
+                schema_version: 1u32
+                next_seq: first_seq + added
+                ack_seq: state.ack_seq
+                catalog: .Some(snapshot)
+                events: kept
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- state codec
+
+pub const STATE_SCHEMA_VERSION: u32 = 1u32
+pub const MAX_EVENTS: u64 = 50u64
+
+priv fn opt_f64_value(v: Option<f64>) -> std.json.Value {
+    match v {
+        .Some(x) => std.json.Value.from_f64(x)
+        .None => .Null
+    }
+}
+
+priv fn cost_value(c: Option<std.json.Value>) -> std.json.Value {
+    match c {
+        .Some(v) => v.clone()
+        .None => .Null
+    }
+}
+
+priv fn plans_value(p: PlanValues) -> std.json.Value {
+    let ob = std.json.object()
+    match p.go { .Some(x) => ob.push("go", std.json.Value.from_f64(x)), .None => () }
+    match p.go_plus { .Some(x) => ob.push("go-plus", std.json.Value.from_f64(x)), .None => () }
+    match p.go_teams { .Some(x) => ob.push("go-teams", std.json.Value.from_f64(x)), .None => () }
+    ob.finish()
+}
+
+priv fn model_value(m: ModelRecord) -> std.json.Value {
+    let ob = std.json.object()
+    ob.push("name", std.json.Value.Str { value: m.name.clone() })
+    ob.push("monthly_usage", plans_value(m.monthly_usage.clone()))
+    ob.push("cost", cost_value(m.cost.clone()))
+    ob.finish()
+}
+
+priv fn catalog_value(c: CatalogSnapshot) -> std.json.Value {
+    let models = std.json.object()
+    for m in c.models { models.push(m.id.clone(), model_value(m.clone())) }
+    let ob = std.json.object()
+    ob.push("fetched_at", std.json.Value.from_u64(c.fetched_at))
+    ob.push("models", models.finish())
+    ob.finish()
+}
+
+priv fn change_value(c: Change) -> std.json.Value {
+    let ob = std.json.object()
+    ob.push("plan", std.json.Value.Str { value: plan_key(c.plan) })
+    ob.push("old", opt_f64_value(c.old))
+    ob.push("new", opt_f64_value(c.new))
+    ob.finish()
+}
+
+priv fn event_value(e: CatalogEvent) -> std.json.Value {
+    let changes: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for c in e.changes { changes.push(change_value(c.clone())) }
+    let ob = std.json.object()
+    ob.push("seq", std.json.Value.from_u64(e.seq))
+    ob.push("detected_at", std.json.Value.from_u64(e.detected_at))
+    let kind_text: str = match e.kind {
+        .Added => "added"
+        .Removed => "removed"
+        .CreditChanged => "credit_changed"
+        .PriceChanged => "price_changed"
+    }
+    ob.push("kind", std.json.Value.Str { value: kind_text })
+    ob.push("model_id", std.json.Value.Str { value: e.model_id.clone() })
+    ob.push("model_name", std.json.Value.Str { value: e.model_name.clone() })
+    ob.push("changes", std.json.Value.List { items: changes })
+    ob.finish()
+}
+
+pub fn encode_state(state: PersistedState) -> str {
+    let ob = std.json.object()
+    ob.push("schema_version", std.json.Value.from_u64(state.schema_version.to_u64()))
+    ob.push("next_seq", std.json.Value.from_u64(state.next_seq))
+    ob.push("ack_seq", std.json.Value.from_u64(state.ack_seq))
+    match state.catalog {
+        .None => ob.push("catalog", .Null)
+        .Some(c) => ob.push("catalog", catalog_value(c.clone()))
+    }
+    let events: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for e in state.events { events.push(event_value(e.clone())) }
+    ob.push("events", std.json.Value.List { items: events })
+    ob.finish().encode()
+}
+
+priv fn field_u64(obj: std.json.Value, key: str) -> Option<u64> {
+    match obj.get_view(key) {
+        .None => .None
+        .Some(v) => v.as_u64()
+    }
+}
+
+priv fn field_str(obj: std.json.Value, key: str) -> Option<str> {
+    match obj.get_view(key) {
+        .None => .None
+        .Some(v) => v.as_str()
+    }
+}
+
+priv fn field_f64_opt(obj: std.json.Value, key: str) -> Option<Option<f64>> {
+    match obj.get_view(key) {
+        .None => .None
+        .Some(v) => if v.is_null() { .Some(.None) } else {
+            match finite_number(v) { .Some(f) => .Some(.Some(f)), .None => .None }
+        }
+    }
+}
+
+priv fn plan_field(mu: std.json.Value, key: str) -> Option<Option<f64>> {
+    match mu.get_view(key) {
+        .None => .Some(.None)
+        .Some(v) => if v.is_null() { .Some(.None) } else {
+            match finite_number(v) { .Some(f) => .Some(.Some(f)), .None => .None }
+        }
+    }
+}
+
+priv fn decode_plans(mu: std.json.Value) -> Option<PlanValues> {
+    if !mu.is_object() { return .None }
+    let go = match plan_field(mu, "go") { .None => return .None, .Some(x) => x }
+    let go_plus = match plan_field(mu, "go-plus") { .None => return .None, .Some(x) => x }
+    let go_teams = match plan_field(mu, "go-teams") { .None => return .None, .Some(x) => x }
+    .Some(PlanValues { go, go_plus, go_teams })
+}
+
+priv fn decode_change(v: std.json.Value) -> Option<Change> {
+    if !v.is_object() { return .None }
+    let plan_s: str = match field_str(v, "plan") { .None => return .None, .Some(s) => s }
+    let plan: Plan = match plan_from_key(plan_s) { .None => return .None, .Some(p) => p }
+    let old = match field_f64_opt(v, "old") { .None => return .None, .Some(x) => x }
+    let new = match field_f64_opt(v, "new") { .None => return .None, .Some(x) => x }
+    .Some(Change { plan, old, new })
+}
+
+priv fn decode_event(v: std.json.Value) -> Option<CatalogEvent> {
+    if !v.is_object() { return .None }
+    let seq: u64 = match field_u64(v, "seq") { .None => return .None, .Some(x) => x }
+    if seq == 0u64 { return .None }
+    let detected_at: u64 = match field_u64(v, "detected_at") { .None => return .None, .Some(x) => x }
+    let kind_s: str = match field_str(v, "kind") { .None => return .None, .Some(s) => s }
+    let kind: EventKind = if kind_s == "added" { .Added } else if kind_s == "removed" { .Removed } else if kind_s == "credit_changed" { .CreditChanged } else if kind_s == "price_changed" { .PriceChanged } else { return .None }
+    let model_id: str = match field_str(v, "model_id") { .None => return .None, .Some(s) => s }
+    if model_id.len == 0u64 { return .None }
+    let model_name: str = match field_str(v, "model_name") { .None => return .None, .Some(s) => s }
+    let changes_val = match v.get_view("changes") { .None => return .None, .Some(x) => x }
+    if !changes_val.is_array() { return .None }
+    let changes: Vec<Change> = Vec.new<Change>()
+    let n: u64 = changes_val.len()
+    let i: u64 = 0u64
+    while i < n {
+        let cv = match changes_val.at_view(i) { .None => return .None, .Some(x) => x }
+        let ch = match decode_change(cv) { .None => return .None, .Some(x) => x }
+        changes.push(ch)
+        i += 1u64
+    }
+    .Some(CatalogEvent { seq, detected_at, kind, model_id, model_name, changes })
+}
+
+priv fn decode_model(id: str, v: std.json.Value) -> Option<ModelRecord> {
+    if !v.is_object() { return .None }
+    let name: str = match field_str(v, "name") { .None => return .None, .Some(s) => s }
+    let mu_val = match v.get_view("monthly_usage") { .None => return .None, .Some(x) => x }
+    let plans = match decode_plans(mu_val) { .None => return .None, .Some(x) => x }
+    let cost_val = match v.get_view("cost") { .None => return .None, .Some(x) => x }
+    let cost: Option<std.json.Value> = if cost_val.is_null() { .None } else { .Some(cost_val.to_owned()) }
+    .Some(ModelRecord { id: id.clone(), name, monthly_usage: plans, cost })
+}
+
+pub fn decode_state(text: str) -> Option<PersistedState> {
+    let root: std.json.Value = try { std.json.Value.parse(text)? } catch { _ => return .None }
+    if !root.is_object() { return .None }
+    let version: u64 = match field_u64(root, "schema_version") { .None => return .None, .Some(x) => x }
+    if version != 1u64 { return .None }
+    let next_seq: u64 = match field_u64(root, "next_seq") { .None => return .None, .Some(x) => x }
+    if next_seq < 1u64 { return .None }
+    let ack_seq: u64 = match field_u64(root, "ack_seq") { .None => return .None, .Some(x) => x }
+    if ack_seq >= next_seq { return .None }
+
+    let catalog_val = match root.get_view("catalog") { .None => return .None, .Some(x) => x }
+    let catalog: Option<CatalogSnapshot> = if catalog_val.is_null() { .None } else {
+        if !catalog_val.is_object() { return .None }
+        let fetched_at: u64 = match field_u64(catalog_val, "fetched_at") { .None => return .None, .Some(x) => x }
+        let models_val = match catalog_val.get_view("models") { .None => return .None, .Some(x) => x }
+        if !models_val.is_object() { return .None }
+        let models_owned: std.json.Value = models_val.to_owned()
+        let keys: buf<str> = match models_owned.clone() { .Object { keys, .. } => keys, _ => return .None }
+        let values: buf<std.json.Value> = match models_owned { .Object { values, .. } => values, _ => return .None }
+        if keys.len() != values.len() { return .None }
+        let models: Vec<ModelRecord> = Vec.new<ModelRecord>()
+        let k: u64 = 0u64
+        while k < keys.len() {
+            let id: str = keys.get(k).clone()
+            if id.len == 0u64 { return .None }
+            let mv: std.json.Value = values.get(k).clone()
+            let rec = match decode_model(id, mv) { .None => return .None, .Some(x) => x }
+            models.push(rec)
+            k += 1u64
+        }
+        models.sort_by { a, b => std.text.cmp(a.id, b.id) }
+        let d: u64 = 1u64
+        while d < models.len() {
+            if models[d - 1u64].id == models[d].id { return .None }
+            d += 1u64
+        }
+        .Some(CatalogSnapshot { fetched_at, models })
+    }
+
+    let events_val = match root.get_view("events") { .None => return .None, .Some(x) => x }
+    if !events_val.is_array() { return .None }
+    let en: u64 = events_val.len()
+    if en > MAX_EVENTS { return .None }
+    let events: Vec<CatalogEvent> = Vec.new<CatalogEvent>()
+    let i: u64 = 0u64
+    let prev: u64 = 0u64
+    while i < en {
+        let ev_val = match events_val.at_view(i) { .None => return .None, .Some(x) => x }
+        let ev = match decode_event(ev_val) { .None => return .None, .Some(x) => x }
+        if ev.seq >= next_seq { return .None }
+        if i > 0u64 && ev.seq <= prev { return .None }
+        prev = ev.seq
+        events.push(ev)
+        i += 1u64
+    }
+    .Some(PersistedState { schema_version: 1u32, next_seq, ack_seq, catalog, events })
+}

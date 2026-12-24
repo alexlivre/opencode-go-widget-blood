@@ -1,0 +1,136 @@
+/// Pure text formatting for the widget (UTC timestamps, amounts, event labels, unread count).
+namespace opencode_go_widget_blood
+
+priv fn pad2(n: u64) -> str {
+    if n < 10u64 { "0$n" } else { "$n" }
+}
+
+priv fn pad4(n: u64) -> str {
+    if n < 10u64 { "000$n" } else if n < 100u64 { "00$n" } else if n < 1000u64 { "0$n" } else { "$n" }
+}
+
+/// Civil UTC parts from unix seconds: (year, month, day, hour, minute).
+priv fn utc_parts(secs: u64) -> (u64, u64, u64, u64, u64) {
+    let days: u64 = secs / 86400u64
+    let rem: u64 = secs % 86400u64
+    let hour: u64 = rem / 3600u64
+    let minute: u64 = (rem % 3600u64) / 60u64
+    let z: u64 = days + 719468u64
+    let era: u64 = z / 146097u64
+    let doe: u64 = z - era * 146097u64
+    let yoe: u64 = (doe - doe / 1460u64 + doe / 36524u64 - doe / 146096u64) / 365u64
+    let year: u64 = yoe + era * 400u64
+    let doy: u64 = doe - (365u64 * yoe + yoe / 4u64 - yoe / 100u64)
+    let mp: u64 = (5u64 * doy + 2u64) / 153u64
+    let day: u64 = doy - (153u64 * mp + 2u64) / 5u64 + 1u64
+    let month: u64 = if mp < 10u64 { mp + 3u64 } else { mp - 9u64 }
+    let year2: u64 = if month <= 2u64 { year + 1u64 } else { year }
+    (year2, month, day, hour, minute)
+}
+
+/// `YYYY-MM-DD HH:MM UTC`.
+pub fn format_utc(secs: u64) -> str {
+    let (y, mo, d, h, mi) = utc_parts(secs)
+    "${pad4(y)}-${pad2(mo)}-${pad2(d)} ${pad2(h)}:${pad2(mi)} UTC"
+}
+
+/// `MM-DD HH:MM UTC`.
+pub fn format_short(secs: u64) -> str {
+    let (y, mo, d, h, mi) = utc_parts(secs)
+    let _ = y
+    "${pad2(mo)}-${pad2(d)} ${pad2(h)}:${pad2(mi)} UTC"
+}
+
+priv fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+/// `resetsAt` display: `YYYY-MM-DD HH:MM UTC` when the ISO prefix matches, else the literal.
+pub fn format_resets(resets_at: str) -> str {
+    if resets_at.len < 16u64 { return resets_at.clone() }
+    let b: [u8] = resets_at
+    let ok: bool = is_digit(b[0]) && is_digit(b[1]) && is_digit(b[2]) && is_digit(b[3])
+        && b[4] == '-' && is_digit(b[5]) && is_digit(b[6])
+        && b[7] == '-' && is_digit(b[8]) && is_digit(b[9])
+        && b[10] == 'T' && is_digit(b[11]) && is_digit(b[12])
+        && b[13] == ':' && is_digit(b[14]) && is_digit(b[15])
+    if !ok { return resets_at.clone() }
+    let date_part: str = resets_at[0..10].clone()
+    let time_part: str = resets_at[11..16].clone()
+    "$date_part $time_part UTC"
+}
+
+/// `$` amount with at most two decimals and none when whole: 60 -> `$60`, 28.5 -> `$28.5`.
+pub fn format_amount(value: f64) -> str {
+    let negative: bool = value < 0.0
+    let abs_value: f64 = if negative { -value } else { value }
+    let cents: u64 = (abs_value * 100.0 + 0.5).to_u64()
+    let whole: u64 = cents / 100u64
+    let frac: u64 = cents % 100u64
+    let s: str = if negative { "-$" } else { "$" }
+    s.push_u64(whole)
+    if frac != 0u64 {
+        s.push(".")
+        if frac % 10u64 == 0u64 {
+            s.push_u64(frac / 10u64)
+        } else {
+            if frac < 10u64 { s.push("0") }
+            s.push_u64(frac)
+        }
+    }
+    s
+}
+
+pub fn format_opt_amount(v: Option<f64>) -> str {
+    match v {
+        .Some(x) => format_amount(x)
+        .None => "sem valor"
+    }
+}
+
+pub fn plan_label(p: Plan) -> str {
+    match p {
+        Plan.Go => "Go"
+        Plan.GoPlus => "Go Plus"
+        Plan.GoTeams => "Go Teams"
+    }
+}
+
+pub fn event_text(ev: CatalogEvent) -> str {
+    match ev.kind {
+        .Added => "Novo modelo: ${ev.model_name} (${ev.model_id})"
+        .Removed => "Removido: ${ev.model_name} (${ev.model_id})"
+        .PriceChanged => "Preço: ${ev.model_name} — valores por token mudaram"
+        .CreditChanged => {
+            let s: str = "Crédito: ${ev.model_name} — "
+            let i: u64 = 0u64
+            while i < ev.changes.len() {
+                let c = ev.changes[i]
+                if i > 0u64 { s.push("; ") }
+                s.push(plan_label(c.plan))
+                s.push(": ")
+                s.push(format_opt_amount(c.old))
+                s.push(" → ")
+                s.push(format_opt_amount(c.new))
+                i += 1u64
+            }
+            s
+        }
+    }
+}
+
+pub fn event_line(ev: CatalogEvent) -> str {
+    "${format_short(ev.detected_at)} ${event_text(ev)}"
+}
+
+pub fn unread_count(ack_seq: u64, events: Vec<CatalogEvent>) -> u64 {
+    let n: u64 = 0u64
+    let i: u64 = 0u64
+    while i < events.len() {
+        if events[i].seq > ack_seq { n += 1u64 }
+        i += 1u64
+    }
+    n
+}
+
+pub fn status_is_limit(meter: Meter) -> bool {
+    meter.status == "rate-limited"
+}
